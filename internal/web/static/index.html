@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>frpdeck · FRP 部署与管理台</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%234f8cff'/><circle cx='16' cy='16' r='6' fill='white'/></svg>">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="auth-gate" class="auth-gate hidden">
+    <div class="auth-card">
+      <div class="brand-mark">
+        <span class="brand-dot"></span>
+        <span>frpdeck</span>
+      </div>
+      <h1 id="auth-title">管理员登录</h1>
+      <p id="auth-subtitle" class="muted">保护本地加密保存的 SSH 凭证、FRP Token 与隧道控制权限。</p>
+      <form id="auth-form">
+        <label class="field">
+          <span>管理员密码</span>
+          <input id="auth-password" type="password" required minlength="6" autocomplete="current-password" placeholder="至少 6 位">
+        </label>
+        <label id="auth-confirm-wrap" class="field hidden">
+          <span>确认密码</span>
+          <input id="auth-confirm" type="password" minlength="6" autocomplete="new-password" placeholder="再次输入管理员密码">
+        </label>
+        <div id="auth-error" class="alert alert-error hidden"></div>
+        <button id="auth-submit" class="btn btn-primary btn-block" type="submit">登录</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <div class="brand-mark">
+          <span class="brand-dot"></span>
+          <span>frpdeck</span>
+        </div>
+        <span class="badge badge-subtle">Linux</span>
+      </div>
+      <nav class="nav">
+        <button class="nav-item active" data-view="nodes">
+          <span>服务端管理</span>
+          <span id="nav-node-count" class="nav-count">0</span>
+        </button>
+        <button class="nav-item" data-view="deploy">
+          <span>SSH 一键部署</span>
+        </button>
+        <button class="nav-item" data-view="clients">
+          <span>客户端与穿透</span>
+          <span id="nav-client-count" class="nav-count">0</span>
+        </button>
+        <button class="nav-item" data-view="settings">
+          <span>设置 & Agent CLI</span>
+        </button>
+      </nav>
+      <div class="sidebar-foot">
+        <button id="btn-logout" class="btn btn-ghost btn-sm btn-block">退出登录</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div id="toast-container" class="toast-container"></div>
+
+      <!-- VIEW: NODES -->
+      <section id="view-nodes" class="view">
+        <div class="view-head">
+          <div>
+            <h1>FRP 服务端管理</h1>
+            <p class="muted">账号登录管理已部署或手动纳管的 frps 节点，查看实时隧道、流量、日志与远程配置。</p>
+          </div>
+          <div class="actions">
+            <button id="btn-open-login-node" class="btn btn-secondary">账号登录已有服务端</button>
+            <button class="btn btn-primary" data-jump="deploy">+ SSH 一键部署</button>
+          </div>
+        </div>
+
+        <div id="nodes-empty" class="empty-state hidden">
+          <h3>还没有纳管的 FRP 服务端</h3>
+          <p class="muted">你可以填入公网机器的 SSH 信息一键部署 frps，或使用已有 frps 的 Dashboard 账号登录纳管。</p>
+          <div class="actions">
+            <button class="btn btn-primary" data-jump="deploy">SSH 一键部署服务端</button>
+            <button id="btn-open-login-node-empty" class="btn btn-secondary">账号登录已有服务端</button>
+          </div>
+        </div>
+
+        <div id="nodes-grid" class="card-grid"></div>
+
+        <!-- Node Detail Drawer/Panel -->
+        <div id="node-detail" class="panel hidden">
+          <div class="panel-head">
+            <div>
+              <div class="row-gap">
+                <h2 id="nd-title">节点详情</h2>
+                <span id="nd-status-badge" class="badge">检查中</span>
+              </div>
+              <p id="nd-subtitle" class="muted mono"></p>
+            </div>
+            <div class="actions">
+              <button id="nd-refresh" class="btn btn-secondary btn-sm">刷新</button>
+              <button id="nd-edit" class="btn btn-secondary btn-sm">编辑节点</button>
+              <button id="nd-probe" class="btn btn-secondary btn-sm">网络诊断</button>
+              <button id="nd-creds" class="btn btn-secondary btn-sm">连接凭证</button>
+              <button id="nd-create-client" class="btn btn-primary btn-sm">基于此节点建客户端</button>
+              <button id="nd-close" class="btn btn-ghost btn-sm">关闭</button>
+            </div>
+          </div>
+
+          <div id="nd-alert" class="alert alert-warn hidden"></div>
+
+          <div class="stats-row" id="nd-stats"></div>
+
+          <div class="tabs">
+            <button class="tab active" data-nd-tab="proxies">在线隧道</button>
+            <button class="tab" data-nd-tab="clients">已连客户端</button>
+            <button class="tab" data-nd-tab="ops">SSH 运维与日志</button>
+            <button class="tab" data-nd-tab="config">编辑 frps.toml</button>
+          </div>
+
+          <div id="nd-tab-proxies" class="tab-pane">
+            <div class="toolbar">
+              <span class="muted" id="nd-ports-summary"></span>
+              <button id="nd-clear-offline" class="btn btn-secondary btn-sm">清理离线隧道</button>
+            </div>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>隧道名称</th><th>类型</th><th>状态</th><th>远程端口/域名</th>
+                    <th>连接数</th><th>今日入/出流量</th><th>最后上线</th>
+                  </tr>
+                </thead>
+                <tbody id="nd-proxies-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="nd-tab-clients" class="tab-pane hidden">
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr><th>客户端 ID</th><th>主机名</th><th>来源 IP</th><th>版本</th><th>状态</th></tr>
+                </thead>
+                <tbody id="nd-clients-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="nd-tab-ops" class="tab-pane hidden">
+            <div class="toolbar">
+              <div class="actions">
+                <button class="btn btn-secondary btn-sm" data-svc-act="status">查看状态</button>
+                <button class="btn btn-secondary btn-sm" data-svc-act="restart">重启 frps</button>
+                <button class="btn btn-secondary btn-sm" data-svc-act="start">启动</button>
+                <button class="btn btn-secondary btn-sm" data-svc-act="stop">停止</button>
+                <button id="nd-fetch-logs" class="btn btn-secondary btn-sm">拉取日志</button>
+              </div>
+              <button class="btn btn-danger btn-sm" data-svc-act="uninstall">卸载远端 frps</button>
+            </div>
+            <pre id="nd-ops-output" class="console">点击上方按钮通过 SSH 查看 frps 状态或日志...</pre>
+          </div>
+
+          <div id="nd-tab-config" class="tab-pane hidden">
+            <div class="toolbar">
+              <span class="muted">保存前将自动在远端执行 <code class="mono">frps verify</code> 校验语法并同步本地记录</span>
+              <div class="actions">
+                <button id="nd-load-cfg" class="btn btn-secondary btn-sm">重新读取</button>
+                <button id="nd-save-cfg" class="btn btn-primary btn-sm" disabled>校验保存并重启</button>
+              </div>
+            </div>
+            <textarea id="nd-cfg-editor" class="code-editor" rows="16" spellcheck="false"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW: DEPLOY SERVER -->
+      <section id="view-deploy" class="view hidden">
+        <div class="view-head">
+          <div>
+            <h1>SSH 一键部署 FRP 服务端</h1>
+            <p class="muted">填入目标 Linux 服务器的 SSH 信息，自动完成架构探测、拉取/推送 frps、生成 TOML、注册 systemd 服务并验活纳管。</p>
+          </div>
+        </div>
+
+        <div class="split-2">
+          <form id="deploy-form" class="card form-card">
+            <h3>1. SSH 连接信息</h3>
+            <div class="form-grid">
+              <label class="field">
+                <span>节点名称（可选）</span>
+                <input name="name" placeholder="例如：阿里云-华北">
+              </label>
+              <label class="field">
+                <span>服务器 IP / 域名 *</span>
+                <input name="host" required placeholder="例如：1.2.3.4">
+              </label>
+              <label class="field">
+                <span>SSH 端口</span>
+                <input name="sshPort" type="number" value="22">
+              </label>
+              <label class="field">
+                <span>SSH 用户名</span>
+                <input name="sshUser" value="root">
+              </label>
+              <label class="field">
+                <span>SSH 密码</span>
+                <input name="sshPassword" type="password" placeholder="密码或下方填写私钥">
+              </label>
+              <label class="field">
+                <span>Sudo 密码（非 root 且非免密时）</span>
+                <input name="sudoPassword" type="password" placeholder="留空则默认同 SSH 密码">
+              </label>
+            </div>
+            <label class="field">
+              <span>SSH 私钥内容（可选，支持 PEM/OpenSSH；留空将使用密码或本机 ssh-agent）</span>
+              <textarea name="sshKey" rows="3" class="mono" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+            </label>
+            <div class="row-gap">
+              <label class="checkbox"><input name="sshInsecure" type="checkbox"> 跳过主机密钥校验</label>
+              <label class="checkbox"><input name="saveSsh" type="checkbox" checked> 加密保存 SSH 凭证（用于后续远程运维）</label>
+            </div>
+
+            <h3 class="mt-20">2. FRP 服务端参数</h3>
+            <div class="form-grid">
+              <label class="field">
+                <span>frps 绑定端口 (bindPort)</span>
+                <input name="bindPort" type="number" value="7000">
+              </label>
+              <label class="field">
+                <span>Dashboard 端口</span>
+                <input name="dashboardPort" type="number" value="7500">
+              </label>
+              <label class="field">
+                <span>Dashboard 账号</span>
+                <input name="dashboardUser" value="admin">
+              </label>
+              <label class="field">
+                <span>Dashboard 密码（留空随机生成）</span>
+                <input name="dashboardPassword" placeholder="自动生成高强度密码">
+              </label>
+              <label class="field">
+                <span>认证 Token（留空随机生成）</span>
+                <input name="token" placeholder="自动生成高强度 Token">
+              </label>
+              <label class="field">
+                <span>允许映射端口段 (allowPorts)</span>
+                <input name="allowPorts" placeholder="如：20000-30000（留空不限制）">
+              </label>
+              <label class="field">
+                <span>HTTP 虚拟主机端口（可选）</span>
+                <input name="vhostHttpPort" type="number" placeholder="如：80 或 8080">
+              </label>
+              <label class="field">
+                <span>HTTPS 虚拟主机端口（可选）</span>
+                <input name="vhostHttpsPort" type="number" placeholder="如：443 或 8443">
+              </label>
+              <label class="field">
+                <span>泛域名 (subDomainHost)</span>
+                <input name="subdomainHost" placeholder="如：tunnel.example.com">
+              </label>
+              <label class="field">
+                <span>frp 版本（留空使用最新）</span>
+                <input name="frpVersion" placeholder="latest (如 0.72.1)">
+              </label>
+            </div>
+            <div class="row-gap">
+              <label class="checkbox"><input name="openFirewall" type="checkbox" checked> 自动放行 ufw/firewalld 端口</label>
+              <label class="checkbox"><input name="tlsOnly" type="checkbox"> 强制仅允许 TLS 连接</label>
+            </div>
+
+            <div class="actions mt-20">
+              <button type="button" id="btn-test-ssh" class="btn btn-secondary">测试 SSH 连接</button>
+              <button type="submit" id="btn-deploy-submit" class="btn btn-primary">一键部署到服务器</button>
+            </div>
+          </form>
+
+          <div class="stack">
+            <div class="card">
+              <div class="card-head">
+                <h3>部署实时日志</h3>
+                <span id="deploy-job-badge" class="badge badge-subtle">等待开始</span>
+              </div>
+              <pre id="deploy-log" class="console console-tall">填写左侧信息后点击「一键部署到服务器」...</pre>
+            </div>
+
+            <div id="deploy-result-card" class="card hidden">
+              <div class="card-head">
+                <h3>部署结果信息</h3>
+                <button id="btn-copy-deploy-result" class="btn btn-secondary btn-sm">复制全部信息</button>
+              </div>
+              <div id="deploy-result-body"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW: CLIENTS -->
+      <section id="view-clients" class="view hidden">
+        <div class="view-head">
+          <div>
+            <h1>客户端与内网穿透</h1>
+            <p class="muted">内置托管运行 frpc（即开即用、热重载），也可一键将客户端部署为本机 Linux systemd 常驻服务或导出脚本。</p>
+          </div>
+          <div class="actions">
+            <button id="btn-new-client" class="btn btn-primary">+ 新建客户端配置</button>
+          </div>
+        </div>
+
+        <div id="clients-empty" class="empty-state hidden">
+          <h3>还没有客户端配置</h3>
+          <p class="muted">创建一个客户端并关联你的 FRP 服务端，添加隧道规则即可一键启动内置穿透或部署到本机。</p>
+          <button id="btn-new-client-empty" class="btn btn-primary">+ 新建客户端配置</button>
+        </div>
+
+        <div id="clients-list" class="stack"></div>
+      </section>
+
+      <!-- VIEW: SETTINGS & AGENT CLI -->
+      <section id="view-settings" class="view hidden">
+        <div class="view-head">
+          <div>
+            <h1>全局设置 & Agent CLI 接口</h1>
+            <p class="muted">配置镜像加速、管理员密码，并查看面向 AI Agent 与自动化脚本的 CLI 命令和 API Token。</p>
+          </div>
+        </div>
+
+        <div class="split-2">
+          <div class="stack">
+            <form id="settings-form" class="card form-card">
+              <h3>下载与版本设置</h3>
+              <label class="field">
+                <span>默认 FRP 版本（留空自动获取最新版）</span>
+                <input name="frpVersion" placeholder="如：0.72.1">
+              </label>
+              <label class="field">
+                <span>GitHub 下载镜像前缀（国内网络可选）</span>
+                <input name="mirror" placeholder="如：https://gh-proxy.com/">
+              </label>
+              <button class="btn btn-primary" type="submit">保存设置</button>
+            </form>
+
+            <form id="password-form" class="card form-card">
+              <h3>修改管理员密码</h3>
+              <label class="field">
+                <span>原密码</span>
+                <input name="oldPassword" type="password" required>
+              </label>
+              <label class="field">
+                <span>新密码（至少 6 位）</span>
+                <input name="newPassword" type="password" required minlength="6">
+              </label>
+              <button class="btn btn-secondary" type="submit">更新密码</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <h3>Agent / CLI 接口指南</h3>
+            <p class="muted">本程序自带结构化 JSON CLI（支持 <code class="mono">--json</code>）和本地 REST API，所有状态在 CLI、Agent 与 Web UI 间实时共享。</p>
+            <label class="field">
+              <span>本机 API Token（用于 HTTP API 认证）</span>
+              <div class="row-gap">
+                <input id="api-token-input" class="mono" readonly>
+                <button type="button" id="btn-copy-token" class="btn btn-secondary btn-sm">复制</button>
+              </div>
+            </label>
+            <pre class="console"># 查看机器可读命令规范 (给 Agent 自动发现)
+frpdeck schema --json
+
+# SSH 一键部署服务端并返回完整连接信息
+frpdeck server deploy --host 1.2.3.4 --user root --key-file ~/.ssh/id_ed25519 --json
+
+# 使用账号密码登录已有服务端
+frpdeck server login --host 1.2.3.4 --dashboard-port 7500 --user admin --password '***' --json
+
+# 查看服务端实时状态与隧道
+frpdeck server status &lt;node-id&gt; --json
+
+# 创建客户端并添加 TCP 隧道
+frpdeck client create --name local-dev --node &lt;node-id&gt; --json
+frpdeck client proxy add local-dev --name web --type tcp --local-port 3000 --remote-port 23000 --json
+
+# 启动自带内置 frpc 客户端 / 热重载 / 查看日志
+frpdeck client start local-dev --json
+frpdeck client logs local-dev --lines 50
+
+# 一键部署客户端为本机 Linux systemd 常驻服务
+frpdeck client deploy-local local-dev --mode user --json</pre>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL: LOGIN EXISTING NODE -->
+  <div id="modal-login-node" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h3>账号登录已有 FRP 服务端</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal>✕</button>
+      </div>
+      <form id="login-node-form">
+        <div class="form-grid">
+          <label class="field"><span>节点名称</span><input name="name" placeholder="可选"></label>
+          <label class="field"><span>服务端 IP / 域名 *</span><input name="host" required placeholder="1.2.3.4"></label>
+          <label class="field"><span>Dashboard 端口</span><input name="dashboardPort" type="number" value="7500"></label>
+          <label class="field"><span>frps 绑定端口</span><input name="bindPort" type="number" placeholder="自动识别或 7000"></label>
+          <label class="field"><span>Dashboard 账号 *</span><input name="dashboardUser" value="admin" required></label>
+          <label class="field"><span>Dashboard 密码 *</span><input name="dashboardPassword" type="password" required></label>
+          <label class="field"><span>认证 Token（客户端连接用）</span><input name="token" placeholder="可选，用于客户端自动填充"></label>
+          <label class="field"><span>SSH 用户名（可选，用于运维）</span><input name="sshUser" placeholder="如 root"></label>
+          <label class="field"><span>SSH 密码（可选）</span><input name="sshPassword" type="password"></label>
+          <label class="field"><span>SSH 端口</span><input name="sshPort" type="number" value="22"></label>
+        </div>
+        <label class="checkbox"><input name="dashboardTls" type="checkbox"> Dashboard 使用 HTTPS</label>
+        <div class="actions mt-20">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="submit" class="btn btn-primary">验证并登录纳管</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: CREATE CLIENT -->
+  <div id="modal-client" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h3>新建客户端配置</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal>✕</button>
+      </div>
+      <form id="client-form">
+        <div class="form-grid">
+          <label class="field"><span>客户端名称 *</span><input name="name" required placeholder="如：home-nas / local-dev"></label>
+          <label class="field">
+            <span>关联服务端节点（自动填充地址与 Token）</span>
+            <select name="nodeId" id="cf-node-select"></select>
+          </label>
+          <label class="field"><span>服务端地址（未选节点时必填）</span><input name="serverAddr" placeholder="1.2.3.4"></label>
+          <label class="field"><span>服务端端口</span><input name="serverPort" type="number" value="7000"></label>
+          <label class="field"><span>认证 Token</span><input name="token" placeholder="选节点后可留空自动填充"></label>
+          <label class="field"><span>FRP 版本（可选）</span><input name="frpVersion" placeholder="留空随服务端或最新版"></label>
+        </div>
+        <div class="row-gap">
+          <label class="checkbox"><input name="tlsEnable" type="checkbox"> 启用 TLS 加密连接</label>
+          <label class="checkbox"><input name="autoStart" type="checkbox"> serve 启动时自动运行内置客户端</label>
+        </div>
+        <div class="actions mt-20">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="submit" class="btn btn-primary">创建客户端</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: EDIT NODE -->
+  <div id="modal-edit-node" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h3>编辑服务端节点信息</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal>✕</button>
+      </div>
+      <form id="edit-node-form">
+        <input type="hidden" name="nodeId">
+        <div class="form-grid">
+          <label class="field"><span>节点名称</span><input name="name" required></label>
+          <label class="field"><span>服务端 IP / 域名</span><input name="host" required></label>
+          <label class="field"><span>frps 绑定端口</span><input name="bindPort" type="number" required></label>
+          <label class="field"><span>Dashboard 端口</span><input name="dashboardPort" type="number" required></label>
+          <label class="field"><span>Dashboard 账号</span><input name="dashboardUser"></label>
+          <label class="field"><span>Dashboard 新密码（留空保持不变）</span><input name="dashboardPassword" type="password" placeholder="留空不修改"></label>
+          <label class="field"><span>认证 Token（留空保持不变）</span><input name="token" placeholder="留空不修改"></label>
+          <label class="field"><span>SSH 用户名</span><input name="sshUser" placeholder="如 root"></label>
+          <label class="field"><span>SSH 端口</span><input name="sshPort" type="number" value="22"></label>
+          <label class="field"><span>SSH 新密码（留空不修改）</span><input name="sshPassword" type="password" placeholder="留空不修改"></label>
+          <label class="field"><span>Sudo 新密码（留空不修改）</span><input name="sudoPassword" type="password" placeholder="留空不修改"></label>
+          <label class="field"><span>远端服务名</span><input name="serviceName" placeholder="frps"></label>
+        </div>
+        <label class="field"><span>远端安装目录</span><input name="installDir" placeholder="/opt/frpdeck-frps"></label>
+        <label class="field"><span>SSH 新私钥（留空不修改）</span><textarea name="sshKey" rows="2" class="mono" placeholder="留空不修改"></textarea></label>
+        <div class="row-gap">
+          <label class="checkbox"><input name="dashboardTls" type="checkbox"> Dashboard 使用 HTTPS</label>
+          <label class="checkbox"><input name="tlsOnly" type="checkbox"> 强制仅 TLS 连接</label>
+        </div>
+        <div class="actions mt-20">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="submit" class="btn btn-primary">保存节点修改</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: ADD VISITOR -->
+  <div id="modal-visitor" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h3>添加 STCP / XTCP 访问器 (Visitor)</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal>✕</button>
+      </div>
+      <form id="visitor-form">
+        <input type="hidden" name="clientId">
+        <div class="form-grid">
+          <label class="field"><span>访问器名称 *</span><input name="name" required placeholder="如：secret-ssh-visitor"></label>
+          <label class="field">
+            <span>协议类型</span>
+            <select name="type">
+              <option value="stcp">STCP（加密点对点）</option>
+              <option value="xtcp">XTCP（P2P 打洞）</option>
+              <option value="sudp">SUDP（加密 UDP）</option>
+            </select>
+          </label>
+          <label class="field"><span>远端隧道名称 (serverName) *</span><input name="serverName" required placeholder="对应被访问端的隧道名"></label>
+          <label class="field"><span>访问密钥 (secretKey)</span><input name="secretKey" placeholder="与被访问端一致的密钥"></label>
+          <label class="field"><span>本地监听地址</span><input name="bindAddr" value="127.0.0.1"></label>
+          <label class="field"><span>本地监听端口 *</span><input name="bindPort" type="number" required placeholder="如 6000"></label>
+        </div>
+        <div class="actions mt-20">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="submit" class="btn btn-primary">添加访问器</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: ADD PROXY -->
+  <div id="modal-proxy" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h3>添加隧道规则</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal>✕</button>
+      </div>
+      <form id="proxy-form">
+        <input type="hidden" name="clientId">
+        <div class="row-gap mb-12">
+          <span class="muted">快捷模板：</span>
+          <button type="button" class="btn btn-ghost btn-xs" data-tpl="ssh">SSH (22)</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-tpl="web">本地 Web (3000)</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-tpl="http">HTTP 域名</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-tpl="stcp">STCP 加密</button>
+        </div>
+        <div class="form-grid">
+          <label class="field"><span>隧道名称 *</span><input name="name" required placeholder="如：my-ssh"></label>
+          <label class="field">
+            <span>协议类型</span>
+            <select name="type">
+              <option value="tcp">TCP</option>
+              <option value="udp">UDP</option>
+              <option value="http">HTTP</option>
+              <option value="https">HTTPS</option>
+              <option value="stcp">STCP（加密点对点）</option>
+              <option value="xtcp">XTCP（P2P 打洞）</option>
+            </select>
+          </label>
+          <label class="field"><span>本地地址</span><input name="localIp" value="127.0.0.1"></label>
+          <label class="field"><span>本地端口 *</span><input name="localPort" type="number" required placeholder="如 22 / 3000"></label>
+          <label class="field" data-only="tcp,udp"><span>远程端口</span><input name="remotePort" type="number" placeholder="如 20022"></label>
+          <label class="field hidden" data-only="http,https"><span>自定义域名（逗号分隔）</span><input name="customDomains" placeholder="app.example.com"></label>
+          <label class="field hidden" data-only="http,https"><span>子域名 (subdomain)</span><input name="subdomain" placeholder="dev"></label>
+          <label class="field hidden" data-only="stcp,xtcp"><span>访问密钥 (secretKey)</span><input name="secretKey" placeholder="用于 Visitor 访问鉴权"></label>
+        </div>
+        <div class="actions mt-20">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="submit" class="btn btn-primary">添加并同步</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: GENERIC VIEWER (TOML / LOGS / CREDS / LOCAL DEPLOY) -->
+  <div id="modal-viewer" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <div class="card-head">
+        <h3 id="viewer-title">详情</h3>
+        <div class="actions">
+          <button id="viewer-copy" class="btn btn-secondary btn-sm">复制内容</button>
+          <button class="btn btn-ghost btn-sm" data-close-modal>✕</button>
+        </div>
+      </div>
+      <div id="viewer-body"></div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

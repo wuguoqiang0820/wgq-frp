@@ -1,0 +1,1003 @@
+// Package web serves the embedded Web UI and the authenticated JSON REST API.
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"frpdeck/internal/app"
+	"frpdeck/internal/deploy"
+	"frpdeck/internal/store"
+)
+
+const (
+	sessionCookieName  = "frpdeck_session"
+	maxStoredJobs      = 50
+	jobRetentionTTL    = 15 * time.Minute
+	jobSecretRedactTTL = 2 * time.Minute
+)
+
+type Server struct {
+	App *app.Service
+	mux *http.ServeMux
+
+	jobsMu sync.RWMutex
+	jobs   map[string]*deployJob
+}
+
+type deployJob struct {
+	ID     string               `json:"id"`
+	Status string               `json:"status"` // running | success | failed
+	Logs   []string             `json:"logs"`
+	Result *deploy.ServerResult `json:"result,omitempty"`
+	Error  string               `json:"error,omitempty"`
+
+	createdAt  time.Time
+	finishedAt time.Time
+	mu         sync.Mutex
+	subs       map[chan string]struct{}
+	done       chan struct{}
+}
+
+func newDeployJob() *deployJob {
+	return &deployJob{
+		ID:        store.NewID("job"),
+		Status:    "running",
+		Logs:      []string{},
+		createdAt: time.Now(),
+		subs:      map[chan string]struct{}{},
+		done:      make(chan struct{}),
+	}
+}
+
+func (j *deployJob) appendLog(line string) {
+	j.mu.Lock()
+	j.Logs = append(j.Logs, line)
+	for ch := range j.subs {
+		select {
+		case ch <- line:
+		default:
+		}
+	}
+	j.mu.Unlock()
+}
+
+func (j *deployJob) finish(res *deploy.ServerResult, err error) {
+	j.mu.Lock()
+	if err != nil {
+		j.Status = "failed"
+		j.Error = err.Error()
+	} else {
+		j.Status = "success"
+		j.Result = res
+	}
+	j.finishedAt = time.Now()
+	close(j.done)
+	j.mu.Unlock()
+}
+
+func (j *deployJob) snapshot() (status string, logs []string, res *deploy.ServerResult, errStr string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	cp := make([]string, len(j.Logs))
+	copy(cp, j.Logs)
+	var resCopy *deploy.ServerResult
+	if j.Result != nil {
+		r := *j.Result
+		if !j.finishedAt.IsZero() && time.Since(j.finishedAt) > jobSecretRedactTTL {
+			r.Token = ""
+			r.DashboardPass = ""
+		}
+		resCopy = &r
+	}
+	return j.Status, cp, resCopy, j.Error
+}
+
+func (s *Server) pruneJobsLocked(now time.Time) {
+	for id, j := range s.jobs {
+		j.mu.Lock()
+		fin := j.finishedAt
+		if !fin.IsZero() && now.Sub(fin) > jobSecretRedactTTL && j.Result != nil {
+			j.Result.Token = ""
+			j.Result.DashboardPass = ""
+		}
+		expired := !fin.IsZero() && now.Sub(fin) > jobRetentionTTL
+		j.mu.Unlock()
+		if expired {
+			delete(s.jobs, id)
+		}
+	}
+	// Cap total finished jobs to maxStoredJobs by evicting oldest finished first.
+	for len(s.jobs) > maxStoredJobs {
+		var oldestID string
+		var oldestTime time.Time
+		for id, j := range s.jobs {
+			j.mu.Lock()
+			fin := j.finishedAt
+			j.mu.Unlock()
+			if fin.IsZero() {
+				continue
+			}
+			if oldestID == "" || fin.Before(oldestTime) {
+				oldestID = id
+				oldestTime = fin
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(s.jobs, oldestID)
+	}
+}
+
+func NewServer(svc *app.Service) *Server {
+	s := &Server{
+		App:  svc,
+		mux:  http.NewServeMux(),
+		jobs: map[string]*deployJob{},
+	}
+	s.routes()
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) routes() {
+	// Public auth & health routes
+	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
+	s.mux.HandleFunc("POST /api/v1/auth/setup", s.handleAuthSetup)
+	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)
+	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
+
+	// Authenticated API routes
+	a := s.requireAuth
+	s.mux.HandleFunc("POST /api/v1/auth/password", a(s.handleChangePassword))
+	s.mux.HandleFunc("GET /api/v1/auth/token", a(s.handleGetToken))
+	s.mux.HandleFunc("GET /api/v1/settings", a(s.handleGetSettings))
+	s.mux.HandleFunc("PUT /api/v1/settings", a(s.handlePutSettings))
+
+	// SSH deploy & jobs
+	s.mux.HandleFunc("POST /api/v1/deploy/test-ssh", a(s.handleTestSSH))
+	s.mux.HandleFunc("POST /api/v1/deploy/server", a(s.handleDeployServer))
+	s.mux.HandleFunc("GET /api/v1/deploy/jobs/{id}", a(s.handleGetJob))
+	s.mux.HandleFunc("GET /api/v1/deploy/jobs/{id}/stream", a(s.handleStreamJob))
+
+	// Nodes (frps servers)
+	s.mux.HandleFunc("GET /api/v1/nodes", a(s.handleListNodes))
+	s.mux.HandleFunc("POST /api/v1/nodes/login", a(s.handleLoginNode))
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}", a(s.handleGetNode))
+	s.mux.HandleFunc("PUT /api/v1/nodes/{id}", a(s.handleUpdateNode))
+	s.mux.HandleFunc("DELETE /api/v1/nodes/{id}", a(s.handleDeleteNode))
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/credentials", a(s.handleNodeCredentials))
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/overview", a(s.handleNodeOverview))
+	s.mux.HandleFunc("DELETE /api/v1/nodes/{id}/proxies/offline", a(s.handleClearOfflineProxies))
+	s.mux.HandleFunc("POST /api/v1/nodes/{id}/service/{action}", a(s.handleNodeServiceAction))
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/logs", a(s.handleNodeLogs))
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/config", a(s.handleNodeGetConfig))
+	s.mux.HandleFunc("PUT /api/v1/nodes/{id}/config", a(s.handleNodePutConfig))
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/probe", a(s.handleNodeProbe))
+
+	// Clients (built-in frpc + local systemd service)
+	s.mux.HandleFunc("GET /api/v1/clients", a(s.handleListClients))
+	s.mux.HandleFunc("POST /api/v1/clients", a(s.handleCreateClient))
+	s.mux.HandleFunc("GET /api/v1/clients/{id}", a(s.handleGetClient))
+	s.mux.HandleFunc("PUT /api/v1/clients/{id}", a(s.handleUpdateClient))
+	s.mux.HandleFunc("DELETE /api/v1/clients/{id}", a(s.handleDeleteClient))
+	s.mux.HandleFunc("POST /api/v1/clients/{id}/proxies", a(s.handleAddProxy))
+	s.mux.HandleFunc("DELETE /api/v1/clients/{id}/proxies/{name}", a(s.handleRemoveProxy))
+	s.mux.HandleFunc("POST /api/v1/clients/{id}/visitors", a(s.handleAddVisitor))
+	s.mux.HandleFunc("DELETE /api/v1/clients/{id}/visitors/{name}", a(s.handleRemoveVisitor))
+	s.mux.HandleFunc("POST /api/v1/clients/{id}/start", a(s.handleStartClient))
+	s.mux.HandleFunc("POST /api/v1/clients/{id}/stop", a(s.handleStopClient))
+	s.mux.HandleFunc("POST /api/v1/clients/{id}/reload", a(s.handleReloadClient))
+	s.mux.HandleFunc("GET /api/v1/clients/{id}/logs", a(s.handleClientLogs))
+	s.mux.HandleFunc("GET /api/v1/clients/{id}/toml", a(s.handleClientTOML))
+	s.mux.HandleFunc("GET /api/v1/clients/{id}/install.sh", a(s.handleClientInstallScript))
+	s.mux.HandleFunc("POST /api/v1/clients/{id}/deploy-local", a(s.handleDeployLocalClient))
+	s.mux.HandleFunc("POST /api/v1/clients/{id}/local/{action}", a(s.handleLocalClientAction))
+
+	// Embedded frontend
+	sub, err := fs.Sub(StaticFS, "static")
+	if err == nil {
+		fileServer := http.FileServer(http.FS(sub))
+		s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				writeError(w, http.StatusNotFound, "api endpoint not found")
+				return
+			}
+			fileServer.ServeHTTP(w, r)
+		})
+	}
+}
+
+func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		authMode := s.authMethod(r)
+		if authMode == "" {
+			writeError(w, http.StatusUnauthorized, "未登录或 Token 无效")
+			return
+		}
+		if authMode == "cookie" && isMutatingMethod(r.Method) {
+			if err := checkSameOriginCSRF(r); err != nil {
+				writeError(w, http.StatusForbidden, err.Error())
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) authMethod(r *http.Request) string {
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		tok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		if s.App.ValidateAPIToken(tok) || s.App.ValidateSession(tok) {
+			return "bearer"
+		}
+	}
+	if key := r.Header.Get("X-API-Key"); key != "" && s.App.ValidateAPIToken(key) {
+		return "apikey"
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && s.App.ValidateSession(c.Value) {
+		return "cookie"
+	}
+	return ""
+}
+
+func (s *Server) isAuthenticated(r *http.Request) bool {
+	return s.authMethod(r) != ""
+}
+
+func isMutatingMethod(m string) bool {
+	return m == http.MethodPost || m == http.MethodPut || m == http.MethodPatch || m == http.MethodDelete
+}
+
+// checkSameOriginCSRF blocks cross-site and cross-port browser requests on
+// cookie-authenticated mutating endpoints.
+func checkSameOriginCSRF(r *http.Request) error {
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+		if sfs != "same-origin" && sfs != "none" {
+			return fmt.Errorf("拒绝跨源请求 (Sec-Fetch-Site=%s)", sfs)
+		}
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			return fmt.Errorf("拒绝跨源请求 (Origin=%s)", origin)
+		}
+	} else if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		u, err := url.Parse(ref)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			return fmt.Errorf("拒绝跨源请求 (Referer)")
+		}
+	}
+	if ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))); ct != "" {
+		// Reject HTML simple form content types to prevent form-based CSRF.
+		if strings.HasPrefix(ct, "application/x-www-form-urlencoded") ||
+			strings.HasPrefix(ct, "multipart/form-data") ||
+			strings.HasPrefix(ct, "text/plain") {
+			return fmt.Errorf("不支持的 Content-Type: %s", ct)
+		}
+	}
+	return nil
+}
+
+// ---------- Auth & Settings ----------
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeOK(w, map[string]any{"status": "ok", "time": time.Now().Format(time.RFC3339)})
+}
+
+func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	init, err := s.App.AuthInitialized()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, map[string]any{
+		"initialized":   init,
+		"authenticated": s.isAuthenticated(r),
+	})
+}
+
+func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
+	if err := checkSameOriginCSRF(r); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.App.SetupAdminPassword(body.Password); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	tok, err := s.App.LoginAdmin(body.Password)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	setSessionCookie(w, tok)
+	writeOK(w, map[string]any{"authenticated": true})
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if err := checkSameOriginCSRF(r); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	tok, err := s.App.LoginAdmin(body.Password)
+	if err != nil {
+		code := http.StatusUnauthorized
+		if !errors.Is(err, app.ErrAuth) {
+			code = http.StatusBadRequest
+		}
+		writeError(w, code, err.Error())
+		return
+	}
+	setSessionCookie(w, tok)
+	writeOK(w, map[string]any{"authenticated": true})
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if err := checkSameOriginCSRF(r); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		s.App.LogoutSession(c.Value)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	writeOK(w, map[string]any{"authenticated": false})
+}
+
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	wasCookie := s.authMethod(r) == "cookie"
+	var body struct {
+		OldPassword string `json:"oldPassword"`
+		NewPassword string `json:"newPassword"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.App.ChangeAdminPassword(body.OldPassword, body.NewPassword); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// All previous sessions were revoked; re-issue a fresh cookie for this caller if cookie-authenticated.
+	if wasCookie {
+		setSessionCookie(w, s.App.IssueSession())
+	}
+	writeOK(w, map[string]any{"updated": true})
+}
+
+func (s *Server) handleGetToken(w http.ResponseWriter, r *http.Request) {
+	tok, err := s.App.Store.EnsureAPIToken()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, map[string]any{"token": tok, "tokenPath": s.App.Store.TokenPath()})
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	set, err := s.App.Settings()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, set)
+}
+
+func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	var body store.Settings
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	set, err := s.App.UpdateSettings(body)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, set)
+}
+
+// ---------- Deploy ----------
+
+func (s *Server) handleTestSSH(w http.ResponseWriter, r *http.Request) {
+	var req deploy.ServerRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	info, err := s.App.TestSSH(r.Context(), req)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeOK(w, info)
+}
+
+func (s *Server) handleDeployServer(w http.ResponseWriter, r *http.Request) {
+	var payload struct {
+		deploy.ServerRequest
+		Async   bool  `json:"async"`
+		SaveSSH *bool `json:"saveSsh"`
+	}
+	if err := decodeJSON(r, &payload); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if payload.SaveSSH == nil {
+		payload.ServerRequest.SaveSSH = true
+	} else {
+		payload.ServerRequest.SaveSSH = *payload.SaveSSH
+	}
+
+	if !payload.Async {
+		res, err := deploy.DeployServer(r.Context(), s.App.Store, payload.ServerRequest, nil)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeOK(w, res)
+		return
+	}
+
+	job := newDeployJob()
+	s.jobsMu.Lock()
+	s.pruneJobsLocked(time.Now())
+	s.jobs[job.ID] = job
+	s.jobsMu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		res, err := deploy.DeployServer(ctx, s.App.Store, payload.ServerRequest, job.appendLog)
+		job.finish(res, err)
+	}()
+
+	writeOK(w, map[string]any{"jobId": job.ID, "status": "running"})
+}
+
+func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	s.jobsMu.Lock()
+	s.pruneJobsLocked(time.Now())
+	job, ok := s.jobs[id]
+	s.jobsMu.Unlock()
+	if !ok {
+		writeError(w, http.StatusNotFound, "部署任务不存在或已过期")
+		return
+	}
+	status, logs, res, errStr := job.snapshot()
+	writeOK(w, map[string]any{
+		"id":     job.ID,
+		"status": status,
+		"logs":   logs,
+		"result": res,
+		"error":  errStr,
+	})
+}
+
+func (s *Server) handleStreamJob(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	s.jobsMu.RLock()
+	job, ok := s.jobs[id]
+	s.jobsMu.RUnlock()
+	if !ok {
+		writeError(w, http.StatusNotFound, "部署任务不存在")
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	ch := make(chan string, 64)
+	job.mu.Lock()
+	initial := append([]string(nil), job.Logs...)
+	job.subs[ch] = struct{}{}
+	job.mu.Unlock()
+	defer func() {
+		job.mu.Lock()
+		delete(job.subs, ch)
+		job.mu.Unlock()
+	}()
+
+	sendEvent := func(event string, data any) {
+		b, _ := json.Marshal(data)
+		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b)
+		flusher.Flush()
+	}
+
+	for _, line := range initial {
+		sendEvent("log", map[string]string{"line": line})
+	}
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case line := <-ch:
+			sendEvent("log", map[string]string{"line": line})
+		case <-job.done:
+			// Drain any remaining buffered log lines.
+			for {
+				select {
+				case line := <-ch:
+					sendEvent("log", map[string]string{"line": line})
+				default:
+					status, _, res, errStr := job.snapshot()
+					sendEvent("done", map[string]any{"status": status, "result": res, "error": errStr})
+					return
+				}
+			}
+		}
+	}
+}
+
+// ---------- Nodes ----------
+
+func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	list, err := s.App.ListNodes()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, list)
+}
+
+func (s *Server) handleLoginNode(w http.ResponseWriter, r *http.Request) {
+	var req app.NodeLoginRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	view, info, err := s.App.LoginAndAddNode(r.Context(), req)
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"node": view, "serverInfo": info})
+}
+
+func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
+	view, err := s.App.GetNodeView(r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, view)
+}
+
+func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
+	var req app.NodeUpdateRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	view, err := s.App.UpdateNode(r.PathValue("id"), req)
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, view)
+}
+
+func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
+	if err := s.App.DeleteNode(r.PathValue("id")); err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleNodeCredentials(w http.ResponseWriter, r *http.Request) {
+	creds, err := s.App.GetNodeCredentials(r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, creds)
+}
+
+func (s *Server) handleNodeOverview(w http.ResponseWriter, r *http.Request) {
+	ov, err := s.App.NodeOverview(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, ov)
+}
+
+func (s *Server) handleClearOfflineProxies(w http.ResponseWriter, r *http.Request) {
+	n, err := s.App.FindNode(r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	dc, err := s.App.DashboardForNode(n)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := dc.ClearOfflineProxies(r.Context()); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeOK(w, map[string]any{"cleared": true})
+}
+
+func (s *Server) handleNodeServiceAction(w http.ResponseWriter, r *http.Request) {
+	n, err := s.App.FindNode(r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	action := r.PathValue("action")
+	out, err := deploy.RemoteServiceAction(r.Context(), s.App.Store, n, action)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if action == "uninstall" && r.URL.Query().Get("removeRecord") == "true" {
+		_ = s.App.DeleteNode(n.ID)
+	}
+	writeOK(w, map[string]any{"action": action, "output": out})
+}
+
+func (s *Server) handleNodeLogs(w http.ResponseWriter, r *http.Request) {
+	n, err := s.App.FindNode(r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
+	out, err := deploy.RemoteLogs(r.Context(), s.App.Store, n, lines)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeOK(w, map[string]any{"logs": out})
+}
+
+func (s *Server) handleNodeGetConfig(w http.ResponseWriter, r *http.Request) {
+	n, err := s.App.FindNode(r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	content, err := deploy.RemoteReadConfig(r.Context(), s.App.Store, n)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeOK(w, map[string]any{"configPath": n.ConfigPath, "content": content})
+}
+
+func (s *Server) handleNodePutConfig(w http.ResponseWriter, r *http.Request) {
+	n, err := s.App.FindNode(r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	var body struct {
+		Content string `json:"content"`
+		Restart bool   `json:"restart"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := deploy.RemoteWriteConfig(r.Context(), s.App.Store, n, body.Content, body.Restart); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(w, map[string]any{"saved": true, "restarted": body.Restart})
+}
+
+func (s *Server) handleNodeProbe(w http.ResponseWriter, r *http.Request) {
+	n, err := s.App.FindNode(r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	bindOK, bindDur, bindMsg := deploy.ProbeTCP(n.Host, n.BindPort, 3*time.Second)
+	dashOK, dashDur, dashMsg := deploy.ProbeTCP(n.Host, n.DashboardPort, 3*time.Second)
+	writeOK(w, map[string]any{
+		"host": n.Host,
+		"bindPort": map[string]any{
+			"port": n.BindPort, "reachable": bindOK, "latencyMs": bindDur.Milliseconds(), "message": bindMsg,
+		},
+		"dashboardPort": map[string]any{
+			"port": n.DashboardPort, "reachable": dashOK, "latencyMs": dashDur.Milliseconds(), "message": dashMsg,
+		},
+	})
+}
+
+// ---------- Clients ----------
+
+func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
+	list, err := s.App.ListClients(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, list)
+}
+
+func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
+	var req app.ClientUpsertRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	view, err := s.App.CreateClient(r.Context(), req)
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, view)
+}
+
+func (s *Server) handleGetClient(w http.ResponseWriter, r *http.Request) {
+	view, err := s.App.GetClientView(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, view)
+}
+
+func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
+	var req app.ClientUpsertRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	view, err := s.App.UpdateClient(r.Context(), r.PathValue("id"), req)
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, view)
+}
+
+func (s *Server) handleDeleteClient(w http.ResponseWriter, r *http.Request) {
+	if err := s.App.DeleteClient(r.Context(), r.PathValue("id")); err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleAddProxy(w http.ResponseWriter, r *http.Request) {
+	var p app.ProxyInput
+	if err := decodeJSON(r, &p); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	view, err := s.App.AddProxy(r.Context(), r.PathValue("id"), p)
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, view)
+}
+
+func (s *Server) handleRemoveProxy(w http.ResponseWriter, r *http.Request) {
+	view, err := s.App.RemoveProxy(r.Context(), r.PathValue("id"), r.PathValue("name"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, view)
+}
+
+func (s *Server) handleAddVisitor(w http.ResponseWriter, r *http.Request) {
+	var v app.VisitorInput
+	if err := decodeJSON(r, &v); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	view, err := s.App.AddVisitor(r.Context(), r.PathValue("id"), v)
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, view)
+}
+
+func (s *Server) handleRemoveVisitor(w http.ResponseWriter, r *http.Request) {
+	view, err := s.App.RemoveVisitor(r.Context(), r.PathValue("id"), r.PathValue("name"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, view)
+}
+
+func (s *Server) handleStartClient(w http.ResponseWriter, r *http.Request) {
+	st, err := s.App.StartBuiltinClient(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, st)
+}
+
+func (s *Server) handleStopClient(w http.ResponseWriter, r *http.Request) {
+	if err := s.App.StopBuiltinClient(r.Context(), r.PathValue("id")); err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"stopped": true})
+}
+
+func (s *Server) handleReloadClient(w http.ResponseWriter, r *http.Request) {
+	if err := s.App.ReloadBuiltinClient(r.Context(), r.PathValue("id")); err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"reloaded": true})
+}
+
+func (s *Server) handleClientLogs(w http.ResponseWriter, r *http.Request) {
+	c, err := s.App.FindClient(r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
+	out, err := s.App.Runner.Logs(c.ID, lines)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, map[string]any{"logs": out})
+}
+
+func (s *Server) handleClientTOML(w http.ResponseWriter, r *http.Request) {
+	content, err := s.App.RenderClientTOML(r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	if r.URL.Query().Get("raw") == "1" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="frpc.toml"`)
+		_, _ = io.WriteString(w, content)
+		return
+	}
+	writeOK(w, map[string]any{"toml": content})
+}
+
+func (s *Server) handleClientInstallScript(w http.ResponseWriter, r *http.Request) {
+	script, err := s.App.RenderClientInstallScript(r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="install-frpc.sh"`)
+	_, _ = io.WriteString(w, script)
+}
+
+func (s *Server) handleDeployLocalClient(w http.ResponseWriter, r *http.Request) {
+	var opts deploy.LocalDeployOpts
+	if r.Body != nil {
+		_ = decodeJSON(r, &opts)
+	}
+	res, err := s.App.DeployLocalClient(r.Context(), r.PathValue("id"), opts)
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, res)
+}
+
+func (s *Server) handleLocalClientAction(w http.ResponseWriter, r *http.Request) {
+	c, err := s.App.FindClient(r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	var body struct {
+		SudoPassword string `json:"sudoPassword"`
+	}
+	if r.Body != nil {
+		_ = decodeJSON(r, &body)
+	}
+	st, err := deploy.LocalClientAction(r.Context(), s.App.Store, c, r.PathValue("action"), body.SudoPassword)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(w, st)
+}
+
+// ---------- Helpers ----------
+
+func setSessionCookie(w http.ResponseWriter, tok string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    tok,
+		Path:     "/",
+		MaxAge:   7 * 24 * 3600,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	if r.Body == nil {
+		return nil
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
+	if err := dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("JSON 解析失败: %w", err)
+	}
+	return nil
+}
+
+func writeOK(w http.ResponseWriter, data any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": data})
+}
+
+func writeError(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": msg})
+}
+
+func writeAppErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, app.ErrNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, app.ErrConflict):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, app.ErrAuth):
+		writeError(w, http.StatusUnauthorized, err.Error())
+	default:
+		writeError(w, http.StatusBadRequest, err.Error())
+	}
+}
