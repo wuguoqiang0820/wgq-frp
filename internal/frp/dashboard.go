@@ -144,8 +144,10 @@ func (d *DashboardClient) ProxiesByType(ctx context.Context, typ string) ([]Prox
 	return resp.Proxies, nil
 }
 
+// AllProxies answers a list, never nil: an frps nothing is registered with has
+// no proxies, and a nil slice would go out over the API as a JSON null.
 func (d *DashboardClient) AllProxies(ctx context.Context) ([]ProxyInfo, error) {
-	var all []ProxyInfo
+	all := []ProxyInfo{}
 	for _, typ := range AllProxyTypes {
 		list, err := d.ProxiesByType(ctx, typ)
 		if err != nil {
@@ -162,9 +164,14 @@ func (d *DashboardClient) AllProxies(ctx context.Context) ([]ProxyInfo, error) {
 }
 
 func (d *DashboardClient) Clients(ctx context.Context) ([]ClientSummary, error) {
-	var list []ClientSummary
+	list := []ClientSummary{}
 	if err := d.doJSON(ctx, http.MethodGet, "/api/clients", &list); err != nil {
 		return nil, err
+	}
+	// A dashboard with no client to show may answer null, which unmarshals
+	// into a nil slice however the variable was set up.
+	if list == nil {
+		list = []ClientSummary{}
 	}
 	return list, nil
 }
