@@ -52,6 +52,21 @@ type ServerRequest struct {
 	ServiceName  string `json:"serviceName,omitempty"`
 	OpenFirewall bool   `json:"openFirewall,omitempty"`
 	SaveSSH      bool   `json:"saveSsh,omitempty"` // default true via handler if unset
+
+	// Force lets the deploy take over from an existing frps on the target (see step 3
+	// of DeployServer). Without it an existing frps or a port collision aborts the deploy.
+	Force bool `json:"force,omitempty"`
+
+	// Local deploys on the machine frpdeck itself runs on, without SSH. The steps,
+	// the probe and the conflicts are the same as for a remote host; root is needed,
+	// directly or through SudoPassword. Host is then only the address the service is
+	// reached under by clients and in the dashboard link (LocalHost when empty).
+	Local bool `json:"local,omitempty"`
+
+	// Set by applyDefaults: the request left these credentials to the deploy and
+	// the store had none for the service, so they are new unless an update in
+	// place takes them from the running configuration (carryOverCredentials).
+	newToken, newDashPass bool
 }
 
 type ServerResult struct {
@@ -74,7 +89,15 @@ type ServerResult struct {
 	PortsToOpen   []string `json:"portsToOpen"`
 	HealthOK      bool     `json:"healthOk"`
 	HealthNote    string   `json:"healthNote,omitempty"`
-	Logs          []string `json:"logs"`
+	Local         bool     `json:"local,omitempty"` // deployed on the machine frpdeck itself runs on
+	// What the pre-deploy probe found on the target, and whether the deploy had to
+	// take over from an existing frps (BackupDir then holds the replaced files).
+	ScanSummary []string `json:"scanSummary,omitempty"`
+	Forced      bool     `json:"forced,omitempty"`
+	BackupDir   string   `json:"backupDir,omitempty"`
+	InPlace     bool     `json:"inPlace,omitempty"`    // updated the service frpdeck deployed earlier
+	Coexisting  bool     `json:"coexisting,omitempty"` // an frps was found and left running beside the new one
+	Logs        []string `json:"logs"`
 }
 
 func (r *ServerRequest) applyDefaults(st *store.Store) {
@@ -84,8 +107,14 @@ func (r *ServerRequest) applyDefaults(st *store.Store) {
 	if r.SSHUser == "" {
 		r.SSHUser = "root"
 	}
+	if r.Local && strings.TrimSpace(r.Host) == "" {
+		r.Host = LocalHost
+	}
 	if r.Name == "" {
 		r.Name = r.Host
+		if r.Local && r.Host == LocalHost {
+			r.Name = "local"
+		}
 	}
 	if r.BindPort == 0 {
 		r.BindPort = 7000
@@ -93,14 +122,35 @@ func (r *ServerRequest) applyDefaults(st *store.Store) {
 	if r.DashboardPort == 0 {
 		r.DashboardPort = 7500
 	}
+	// A deploy aimed at a node the store already knows keeps that node's
+	// credentials unless the request brings its own: an update in place must not
+	// lock out the clients and the dashboards that already use them. A service
+	// updated in place that the store does not know gets them from its running
+	// configuration instead (see carryOverCredentials).
+	known := storedNodeFor(st, r)
 	if r.DashboardUser == "" {
 		r.DashboardUser = "admin"
+		if known != nil && known.DashboardUser != "" {
+			r.DashboardUser = known.DashboardUser
+		}
 	}
-	if r.DashboardPass == "" {
+	r.newDashPass = r.DashboardPass == ""
+	if r.newDashPass {
 		r.DashboardPass = randomSecret(14)
+		if known != nil {
+			if pass, err := st.Decrypt(known.DashboardPass); err == nil && pass != "" {
+				r.DashboardPass, r.newDashPass = pass, false
+			}
+		}
 	}
-	if r.Token == "" {
+	r.newToken = r.Token == ""
+	if r.newToken {
 		r.Token = randomSecret(24)
+		if known != nil {
+			if tok, err := st.Decrypt(known.Token); err == nil && tok != "" {
+				r.Token, r.newToken = tok, false
+			}
+		}
 	}
 	if r.InstallDir == "" {
 		r.InstallDir = "/opt/frpdeck-frps"
@@ -124,18 +174,122 @@ func (r *ServerRequest) applyDefaults(st *store.Store) {
 	}
 }
 
-// DeployServer connects via SSH, installs frps + systemd unit, verifies it, and
-// stores the managed node in the store.
-func DeployServer(ctx context.Context, st *store.Store, req ServerRequest, emit func(line string)) (*ServerResult, error) {
-	req.applyDefaults(st)
-	var logs []string
-	logf := func(format string, args ...any) {
-		msg := fmt.Sprintf(format, args...)
-		logs = append(logs, msg)
-		if emit != nil {
-			emit(msg)
+// carryOverCredentials runs right before a service is updated in place.
+// Credentials the request left open and the store has no answer for are taken
+// from the running configuration, so the clients already connected stay
+// connected. Whatever is still new is announced: it cuts off whoever uses the
+// old value. It returns lines for the log; nothing is written here.
+func carryOverCredentials(ctx context.Context, s remoteExec, req *ServerRequest, scan *ServerScan) []string {
+	if !req.newToken && !req.newDashPass || scan == nil || !scan.InPlace {
+		return nil
+	}
+	rd, ok := s.(interface {
+		ReadFile(ctx context.Context, path string, sudo bool, sudoPass string) (string, error)
+	})
+	if !ok {
+		return nil
+	}
+	cfg := ""
+	for i := range scan.Units {
+		if u := scan.Units[i]; u.Target && u.Config != "" && u.Config != "-" {
+			cfg = u.Config
+			break
 		}
 	}
+	if cfg == "" {
+		cfg = filepath.Join(req.InstallDir, "frps.toml")
+	}
+	content, err := rd.ReadFile(ctx, cfg, true, req.SudoPassword)
+	if err != nil {
+		return []string{fmt.Sprintf("注意: 读不到现有配置 %s，%s", cfg, freshCredentialsNote(req))}
+	}
+	parsed := frp.ParseServerTOML(content)
+	var kept []string
+	if req.newToken && parsed.Token != nil && *parsed.Token != "" {
+		req.Token, req.newToken = *parsed.Token, false
+		kept = append(kept, "Token")
+	}
+	// The dashboard login moves as a whole, for the account the request names or
+	// the default one.
+	if req.newDashPass && parsed.DashboardPass != nil && *parsed.DashboardPass != "" &&
+		(req.DashboardUser == "admin" || (parsed.DashboardUser != nil && *parsed.DashboardUser == req.DashboardUser)) {
+		req.DashboardPass, req.newDashPass = *parsed.DashboardPass, false
+		if parsed.DashboardUser != nil && *parsed.DashboardUser != "" {
+			req.DashboardUser = *parsed.DashboardUser
+		}
+		kept = append(kept, "Dashboard 账号密码")
+	}
+	var notes []string
+	if len(kept) > 0 {
+		notes = append(notes, "就地更新: 沿用现有配置里的 "+strings.Join(kept, " 与 ")+"，已连接的客户端不受影响")
+	}
+	if req.newToken || req.newDashPass {
+		notes = append(notes, "注意: "+freshCredentialsNote(req))
+	}
+	return notes
+}
+
+func freshCredentialsNote(req *ServerRequest) string {
+	var fresh []string
+	if req.newToken {
+		fresh = append(fresh, "Token")
+	}
+	if req.newDashPass {
+		fresh = append(fresh, "Dashboard 密码")
+	}
+	return "本次会生成新的 " + strings.Join(fresh, " 和 ") + "，使用旧值的客户端需要更新配置"
+}
+
+// storedNodeFor returns the stored node a deploy of r would overwrite: the one
+// on the same host, reached the same way, listening on the same bind port. It
+// is nil for a deploy that creates a node.
+func storedNodeFor(st *store.Store, r *ServerRequest) *store.Node {
+	if st == nil || r.Host == "" {
+		return nil
+	}
+	var found *store.Node
+	_ = st.Read(func(state *store.State) error {
+		for i := range state.Nodes {
+			n := state.Nodes[i]
+			if n.Host == r.Host && n.BindPort == r.BindPort && n.Local == r.Local {
+				copied := *n // copy out: the state object is only valid inside Read
+				found = &copied
+				break
+			}
+		}
+		return nil
+	})
+	return found
+}
+
+// remoteExec is the part of an SSH session a deploy needs. *sshx.Client
+// satisfies it; tests drive the same deploy code against a local shell.
+type remoteExec interface {
+	remoteRunner
+	Upload(ctx context.Context, r io.Reader, remotePath string, mode os.FileMode) error
+	WriteFile(ctx context.Context, remotePath string, content []byte, mode os.FileMode, sudo bool, sudoPass string) error
+	RunInput(ctx context.Context, cmd, stdin string) (sshx.Result, error)
+}
+
+type deployLogger struct {
+	logs []string
+	emit func(line string)
+}
+
+func (l *deployLogger) logf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	l.logs = append(l.logs, msg)
+	if l.emit != nil {
+		l.emit(msg)
+	}
+}
+
+// DeployServer connects via SSH, makes sure nothing on the target is in the
+// way, installs frps + systemd unit, verifies it, and stores the managed node
+// in the store. With req.Local it does the same on this machine, without SSH.
+func DeployServer(ctx context.Context, st *store.Store, req ServerRequest, emit func(line string)) (*ServerResult, error) {
+	req.applyDefaults(st)
+	lg := &deployLogger{emit: emit}
 
 	req.Host = strings.TrimSpace(req.Host)
 	req.InstallDir = strings.TrimSpace(req.InstallDir)
@@ -155,7 +309,13 @@ func DeployServer(ctx context.Context, st *store.Store, req ServerRequest, emit 
 		}
 	}
 
-	logf("[1/7] 连接 SSH %s@%s:%d ...", req.SSHUser, req.Host, req.SSHPort)
+	if req.Local {
+		lg.logf("[1/8] 部署目标是本机（frpdeck 所在机器），不经过 SSH")
+		return deployConnected(ctx, st, openLocal(req.SudoPassword), &req, lg)
+	}
+
+	logf := lg.logf
+	logf("[1/8] 连接 SSH %s@%s:%d ...", req.SSHUser, req.Host, req.SSHPort)
 	sshc, err := sshx.Dial(ctx, sshx.Target{
 		Host:           req.Host,
 		Port:           req.SSHPort,
@@ -170,38 +330,135 @@ func DeployServer(ctx context.Context, st *store.Store, req ServerRequest, emit 
 		return nil, err
 	}
 	defer sshc.Close()
+	return deployConnected(ctx, st, sshc, &req, lg)
+}
 
-	logf("[2/7] 探测目标机器平台与 systemd 环境 ...")
+// deployConnected runs the deploy over an open session. The request must
+// already be validated and defaulted.
+func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req *ServerRequest, lg *deployLogger) (res *ServerResult, err error) {
+	logf := lg.logf
+	forced, backupAt := false, ""
+	// How the machine being deployed to is called in the log.
+	where := "目标机"
+	if req.Local {
+		where = "本机"
+	}
+
+	// If a forced deploy fails after it took over, the operator must know that the
+	// old frps is stopped and where its files are.
+	takeoverNote := ""
+	defer func() {
+		if err != nil && takeoverNote != "" {
+			err = fmt.Errorf("%w\n%s", err, takeoverNote)
+		}
+	}()
+
+	logf("[2/8] 探测%s平台与 systemd 环境 ...", where)
 	probeRes, err := sshc.Run(ctx, `printf '%s|%s|%s' "$(uname -s)" "$(uname -m)" "$(command -v systemctl || true)"`)
 	if err != nil || !probeRes.OK() {
-		return nil, fmt.Errorf("探测目标系统失败: %v %s", err, probeRes.Output())
+		return nil, fmt.Errorf("探测%s系统失败: %v %s", where, err, probeRes.Output())
 	}
 	parts := strings.Split(strings.TrimSpace(probeRes.Stdout), "|")
 	if len(parts) < 3 {
-		return nil, fmt.Errorf("无法解析目标平台信息: %q", probeRes.Stdout)
+		return nil, fmt.Errorf("无法解析%s平台信息: %q", where, probeRes.Stdout)
 	}
 	goos, arch := frp.DetectRemotePlatform(parts[0], parts[1])
 	if goos != "linux" {
-		return nil, fmt.Errorf("当前一键部署仅支持 Linux 目标机，检测到: %s", parts[0])
+		return nil, fmt.Errorf("当前一键部署仅支持 Linux，%s检测到: %s", where, parts[0])
 	}
 	if strings.TrimSpace(parts[2]) == "" {
-		return nil, errors.New("目标机器未安装 systemd，暂不支持自动注册服务")
+		return nil, fmt.Errorf("%s未安装 systemd，暂不支持自动注册服务", where)
 	}
 	logf("      平台: %s/%s (systemd 可用)", goos, arch)
 
-	// Check port conflicts against non-frps processes.
-	checkPorts := []int{req.BindPort, req.DashboardPort}
-	if req.VhostHTTPPort > 0 {
-		checkPorts = append(checkPorts, req.VhostHTTPPort)
-	}
-	if req.VhostHTTPSPort > 0 {
-		checkPorts = append(checkPorts, req.VhostHTTPSPort)
-	}
-	if conflict, err := checkRemotePorts(ctx, sshc, checkPorts); err == nil && conflict != "" {
-		logf("      注意: 检测到端口监听: %s", conflict)
+	// Read-only probe of the target. Nothing below writes to it before this step
+	// is happy; on a conflict the deploy stops with the target untouched.
+	logf("[3/8] 探查%s是否已有 frps（只读探查，不修改任何内容）...", where)
+	scan, scanErr := ScanExisting(ctx, sshc, *req, req.SudoPassword, ScanOptions{})
+	if scanErr != nil {
+		if !req.Force {
+			if errors.Is(scanErr, sshx.ErrSudoDenied) {
+				return nil, fmt.Errorf("部署前探查失败（未对%s做任何修改）: %w；请提供正确的 sudo 密码（--sudo-password）后重试", where, scanErr)
+			}
+			return nil, fmt.Errorf("部署前探查失败，为避免覆盖%s已有的 frps 已中止（确认%s没有 frps 可用 --force 跳过探查）: %w", where, where, scanErr)
+		}
+		logf("      警告: 探查失败，按 --force 继续部署: %v", scanErr)
+	} else {
+		scan.Assess(*req, KnownNodeForHost(st, req.Host, req.Local))
+		logf("      %s", scan.Methods)
+		for _, line := range scan.Summary {
+			logf("      %s", line)
+		}
+		for _, w := range scan.Warnings {
+			logf("      注意: %s", w)
+		}
+		if scan.InPlace {
+			logf("      这是本工具部署的服务，将就地更新")
+		}
+		if len(scan.Conflicts) > 0 {
+			logf("      发现 %d 项冲突:", len(scan.Conflicts))
+			for _, c := range scan.Conflicts {
+				logf("        - %s", c.Message)
+			}
+		}
+		switch {
+		case len(scan.Conflicts) == 0 && len(scan.StaleFiles) > 0:
+			backupAt = fmt.Sprintf("%s/backup-%s", req.InstallDir, time.Now().Format("20060102-150405"))
+			logf("      先把安装目录内的旧 frps 文件备份到 %s", backupAt)
+			lines, err := backupRemote(ctx, sshc, backupAt, scan.StaleFiles, req.SudoPassword)
+			for _, line := range lines {
+				logf("        %s", line)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("备份安装目录内的旧文件失败: %w", err)
+			}
+
+		case len(scan.Conflicts) == 0:
+			// nothing in the way
+
+		case !req.Force || scan.HasHardConflicts():
+			return nil, &ServerExistsError{Scan: scan, Force: req.Force}
+
+		default:
+			plan := scan.takeoverPlan(*req)
+			backupAt = fmt.Sprintf("%s/backup-%s", req.InstallDir, time.Now().Format("20060102-150405"))
+			logf("      --force: 备份并停用与之冲突的旧 frps（备份目录 %s）", backupAt)
+			lines, err := runTakeoverScript(ctx, sshc, buildTakeoverScript(backupAt, plan, scan.Summary), req.SudoPassword)
+			for _, line := range lines {
+				logf("        %s", line)
+			}
+			for _, line := range plan.Retained {
+				logf("        保留未动: %s", line)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("停用旧的 frps 失败: %w", err)
+			}
+			forced = true
+			busy, err := busyRemotePorts(ctx, sshc, requestedPorts(*req))
+			if err != nil {
+				return nil, err
+			}
+			// The service being updated in place keeps running until its binary is replaced.
+			busy = exceptInts(busy, scan.inPlacePorts(requestedPorts(*req)))
+			if len(busy) > 0 {
+				if takeoverStoppedSomething(lines) {
+					// Part of what was in the way is down: the operator has to know.
+					takeoverNote = fmt.Sprintf("注意: 与本次部署冲突的部分旧 frps 已被停用（被替换的文件备份在 %s）；新的 frps 未能部署成功，需要时请从备份目录取回原文件", backupAt)
+					return nil, fmt.Errorf("已停用部分旧 frps，但端口 %s 仍被占用；请检查占用这些端口的进程后重试", joinInts(busy))
+				}
+				logf("      端口 %s 仍被占用，接管未成功", joinInts(busy))
+				return nil, fmt.Errorf("端口 %s 仍被占用，未能停用占用它们的程序，本次部署未继续（相关文件已备份到 %s，原有程序未被修改）；请检查占用这些端口的进程后重试", joinInts(busy), backupAt)
+			}
+			logf("      接管完成，端口 %s 已释放", joinInts(requestedPorts(*req)))
+			// From here on a failure leaves the target without the old frps: say so.
+			takeoverNote = fmt.Sprintf("注意: 与本次部署冲突的旧 frps 已被停用（被替换的文件备份在 %s）；新的 frps 未能部署成功，需要时请从备份目录取回原文件", backupAt)
+		}
+		for _, line := range carryOverCredentials(ctx, sshc, req, scan) {
+			logf("      %s", line)
+		}
 	}
 
-	logf("[3/7] 准备 frps 二进制 (版本=%s, %s/%s) ...", versionLabel(req.FrpVersion), goos, arch)
+	logf("[4/8] 准备 frps 二进制 (版本=%s, %s/%s) ...", versionLabel(req.FrpVersion), goos, arch)
 	ar, err := frp.EnsureArchive(ctx, st.CacheDir(), req.FrpVersion, goos, arch, req.Mirror, func(f string, a ...any) {
 		logf("      "+f, a...)
 	})
@@ -214,16 +471,23 @@ func DeployServer(ctx context.Context, st *store.Store, req ServerRequest, emit 
 	}
 	req.FrpVersion = ar.Version
 
-	logf("[4/7] 上传 frps (%d KB) 到 %s ...", len(frpsBin)/1024, req.InstallDir)
+	if req.Local {
+		logf("[5/8] 放置 frps (%d KB) 到 %s ...", len(frpsBin)/1024, req.InstallDir)
+	} else {
+		logf("[5/8] 上传 frps (%d KB) 到 %s ...", len(frpsBin)/1024, req.InstallDir)
+	}
 	binPath := filepath.Join(req.InstallDir, "frps")
 	cfgPath := filepath.Join(req.InstallDir, "frps.toml")
 	logPath := filepath.Join(req.InstallDir, "frps.log")
 
-	// Stop existing service if updating in place so binary replacement succeeds cleanly.
+	// Stop the existing service if updating in place so binary replacement succeeds cleanly.
 	// If the update fails midway, restore the previous running state.
 	prevActive := false
 	if res, err := sshc.Run(ctx, "systemctl is-active "+req.ServiceName+" 2>/dev/null || true"); err == nil {
 		prevActive = strings.TrimSpace(res.Stdout) == "active"
+	}
+	if prevActive {
+		logf("      停止正在运行的 %s.service，以便替换程序 ...", req.ServiceName)
 	}
 	_, _ = sshc.RunSudo(ctx, fmt.Sprintf("systemctl stop %s 2>/dev/null || true", req.ServiceName), req.SudoPassword)
 	deployedOK := false
@@ -237,7 +501,7 @@ func DeployServer(ctx context.Context, st *store.Store, req ServerRequest, emit 
 
 	tmpBin := fmt.Sprintf("/tmp/frps-%d", time.Now().UnixNano())
 	if err := sshc.Upload(ctx, bytes.NewReader(frpsBin), tmpBin, 0o755); err != nil {
-		return nil, fmt.Errorf("上传 frps 失败: %w", err)
+		return nil, fmt.Errorf("%s frps 失败: %w", map[bool]string{true: "放置", false: "上传"}[req.Local], err)
 	}
 	defer func() {
 		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -250,7 +514,7 @@ func DeployServer(ctx context.Context, st *store.Store, req ServerRequest, emit 
 		return nil, fmt.Errorf("安装 frps 二进制失败: %v %s", err, res.Output())
 	}
 
-	logf("[5/7] 写入配置 %s 并校验 ...", cfgPath)
+	logf("[6/8] 写入配置 %s 并校验 ...", cfgPath)
 	tomlContent, err := frp.RenderServerTOML(frp.ServerRenderOpts{
 		BindAddr:       "0.0.0.0",
 		BindPort:       req.BindPort,
@@ -276,7 +540,7 @@ func DeployServer(ctx context.Context, st *store.Store, req ServerRequest, emit 
 		return nil, fmt.Errorf("远端 frps 配置校验失败: %v %s", err, res.Output())
 	}
 
-	logf("[6/7] 注册并启动 systemd 服务 %s.service ...", req.ServiceName)
+	logf("[7/8] 注册并启动 systemd 服务 %s.service ...", req.ServiceName)
 	unit := renderServerUnit(req.ServiceName, binPath, cfgPath, req.InstallDir)
 	unitPath := fmt.Sprintf("/etc/systemd/system/%s.service", req.ServiceName)
 	if err := sshc.WriteFile(ctx, unitPath, []byte(unit), 0o644, true, req.SudoPassword); err != nil {
@@ -290,14 +554,14 @@ func DeployServer(ctx context.Context, st *store.Store, req ServerRequest, emit 
 	}
 	deployedOK = true
 
-	portsToOpen := buildPortsList(req)
+	portsToOpen := buildPortsList(*req)
 	if req.OpenFirewall {
 		logf("      正在尝试放行本机防火墙端口 (%s) ...", strings.Join(portsToOpen, ", "))
-		fwMsg := openRemoteFirewall(ctx, sshc, req, req.SudoPassword)
+		fwMsg := openRemoteFirewall(ctx, sshc, *req, req.SudoPassword)
 		logf("      防火墙: %s", fwMsg)
 	}
 
-	logf("[7/7] 健康检查与自动纳管 ...")
+	logf("[8/8] 健康检查与自动纳管 ...")
 	// Verify locally on the remote host first (works even if cloud security group is still closed).
 	// Pass credentials via curl -K - on stdin so they never show up in `ps` / /proc/cmdline.
 	curlCfg := fmt.Sprintf("user = %s\n", curlQuote(req.DashboardUser+":"+req.DashboardPass))
@@ -323,17 +587,25 @@ func DeployServer(ctx context.Context, st *store.Store, req ServerRequest, emit 
 	}
 	if healthOK {
 		healthNote = "公网 Dashboard API 连通正常"
-		logf("      公网验收通过: %s", dashURL)
+		if req.Local {
+			healthNote = "Dashboard API 连通正常"
+		}
+		logf("      验收通过: %s", dashURL)
 	} else if strings.TrimSpace(localCheck.Stdout) == "OK" {
-		healthNote = fmt.Sprintf("frps 已在目标机正常运行，但本机无法直连 %s；请在云厂商安全组/防火墙放行端口: %s",
-			dashHostPort, strings.Join(portsToOpen, ", "))
+		healthNote = fmt.Sprintf("frps 已在%s正常运行，但本机无法直连 %s；请在云厂商安全组/防火墙放行端口: %s",
+			where, dashHostPort, strings.Join(portsToOpen, ", "))
+		if req.Local {
+			// The service answers on loopback; the address given for it does not lead here.
+			healthNote = fmt.Sprintf("frps 已在本机正常运行，但通过地址 %s 访问不到；请确认它是本机网卡上的地址，并放行防火墙/安全组端口: %s",
+				dashHostPort, strings.Join(portsToOpen, ", "))
+		}
 		logf("      警告: %s", healthNote)
 	} else {
 		logf("      警告: 健康检查未通过: %s", healthNote)
 	}
 
 	// Persist node in store (update existing node if host+bindPort match).
-	node, err := upsertNodeFromDeploy(st, req, cfgPath)
+	node, err := upsertNodeFromDeploy(st, *req, cfgPath)
 	if err != nil {
 		return nil, fmt.Errorf("部署成功但保存节点信息失败: %w", err)
 	}
@@ -359,8 +631,22 @@ func DeployServer(ctx context.Context, st *store.Store, req ServerRequest, emit 
 		PortsToOpen:   portsToOpen,
 		HealthOK:      healthOK,
 		HealthNote:    healthNote,
-		Logs:          logs,
+		Local:         req.Local,
+		ScanSummary:   scanSummary(scan),
+		Forced:        forced,
+		BackupDir:     backupAt,
+		InPlace:       scan != nil && scan.InPlace,
+		Coexisting:    scan != nil && scan.Coexisting,
+		Logs:          lg.logs,
 	}, nil
+}
+
+// scanSummary returns the probe lines when the probe ran, nil otherwise.
+func scanSummary(scan *ServerScan) []string {
+	if scan == nil {
+		return nil
+	}
+	return scan.Summary
 }
 
 func upsertNodeFromDeploy(st *store.Store, req ServerRequest, cfgPath string) (*store.Node, error) {
@@ -392,7 +678,7 @@ func upsertNodeFromDeploy(st *store.Store, req ServerRequest, cfgPath string) (*
 	var saved *store.Node
 	err = st.Update(func(state *store.State) error {
 		for _, n := range state.Nodes {
-			if n.Host == req.Host && n.BindPort == req.BindPort {
+			if n.Host == req.Host && n.BindPort == req.BindPort && n.Local == req.Local {
 				saved = n
 				break
 			}
@@ -406,6 +692,7 @@ func upsertNodeFromDeploy(st *store.Store, req ServerRequest, cfgPath string) (*
 		}
 		saved.Name = req.Name
 		saved.Host = req.Host
+		saved.Local = req.Local
 		saved.SSHPort = req.SSHPort
 		saved.SSHUser = req.SSHUser
 		saved.SSHInsecure = req.SSHInsecure
@@ -472,7 +759,7 @@ func buildPortsList(req ServerRequest) []string {
 	return ports
 }
 
-func openRemoteFirewall(ctx context.Context, sshc *sshx.Client, req ServerRequest, sudoPass string) string {
+func openRemoteFirewall(ctx context.Context, sshc remoteRunner, req ServerRequest, sudoPass string) string {
 	ports := []int{req.BindPort, req.DashboardPort}
 	if req.VhostHTTPPort > 0 {
 		ports = append(ports, req.VhostHTTPPort)
@@ -508,21 +795,33 @@ fi`, strings.Join(ufwCmds, " && "), strings.Join(fwdCmds, " && "))
 	return strings.TrimSpace(res.Output())
 }
 
-func checkRemotePorts(ctx context.Context, sshc *sshx.Client, ports []int) (string, error) {
-	var exprs []string
-	for _, p := range ports {
-		exprs = append(exprs, ":"+strconv.Itoa(p)+`\b`)
+// openLocal opens this machine for commands that need root. Tests replace it
+// with one that answers sudo themselves, so no test depends on (or disturbs)
+// the sudo setup of the machine running it.
+var openLocal = func(sudoPass string) session { return NewLocalExec(sudoPass) }
+
+// ProbeLocal is the read-only probe on this machine: what a `server scan --local`
+// runs. It runs as root when frpdeck is root or has sudo, and with what the
+// running user may see otherwise (reported by the scan).
+func ProbeLocal(ctx context.Context, st *store.Store, req ServerRequest) (*ServerScan, error) {
+	if strings.TrimSpace(req.Host) == "" {
+		req.Host = LocalHost
 	}
-	cmd := fmt.Sprintf(`ss -lnt 2>/dev/null | grep -E '(%s)' || true`, strings.Join(exprs, "|"))
-	res, err := sshc.Run(ctx, cmd)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(res.Stdout), nil
+	req.Local = true
+	return ProbeServer(ctx, st, openLocal(req.SudoPassword), req)
 }
 
-// DialNode opens an SSH session to a stored node.
-func DialNode(ctx context.Context, st *store.Store, n *store.Node) (*sshx.Client, string, error) {
+// session is an open command channel to the machine a deploy or a stored node
+// lives on: an SSH connection (*sshx.Client), or this machine (*localExec).
+type session interface {
+	remoteExec
+	ReadFile(ctx context.Context, path string, sudo bool, sudoPass string) (string, error)
+	Close() error
+}
+
+// DialNode opens a session to a stored node: over SSH, or on this machine for a
+// node that was deployed locally. It also returns the sudo password to use.
+func DialNode(ctx context.Context, st *store.Store, n *store.Node) (session, string, error) {
 	pass, err := st.Decrypt(n.SSHPassword)
 	if err != nil {
 		return nil, "", err
@@ -541,6 +840,9 @@ func DialNode(ctx context.Context, st *store.Store, n *store.Node) (*sshx.Client
 	}
 	if sudoPass == "" {
 		sudoPass = pass
+	}
+	if n.Local {
+		return openLocal(sudoPass), sudoPass, nil
 	}
 	c, err := sshx.Dial(ctx, sshx.Target{
 		Host:           n.Host,
@@ -593,7 +895,145 @@ func RemoteServiceAction(ctx context.Context, st *store.Store, n *store.Node, ac
 	if !res.OK() && action != "status" {
 		return res.Output(), fmt.Errorf("执行 %s 失败: %s", action, res.Output())
 	}
-	return res.Output(), nil
+	out := res.Output()
+	if action == "start" || action == "restart" {
+		if closed := waitServiceListening(ctx, sshc, servicePorts(n.BindPort, n.DashboardPort)); len(closed) > 0 {
+			if out != "" && !strings.HasSuffix(out, "\n") {
+				out += "\n"
+			}
+			out += "注意: 服务已启动，但" + closedPortsNote(closed, serviceStateOf(ctx, sshc, svc)) + "\n"
+		}
+	}
+	return out, nil
+}
+
+// serviceReadyTimeout is how long a start or a restart waits for frps to listen
+// again before reporting the service up and its ports closed.
+var serviceReadyTimeout = 10 * time.Second
+
+// waitServiceListening waits until every one of ports has a TCP listener on
+// the target, or serviceReadyTimeout passes. systemd calls a simple service
+// active as soon as its process is forked; frps opens its ports a moment
+// later, and whoever looks at the node right after a restart would find it
+// offline. It returns the ports that are still not listening, and none where
+// there was nothing to read.
+func waitServiceListening(ctx context.Context, r remoteRunner, ports []int) []int {
+	if len(ports) == 0 {
+		return nil
+	}
+	deadline := time.Now().Add(serviceReadyTimeout)
+	for {
+		busy, err := busyRemotePorts(ctx, r, ports)
+		if err != nil {
+			return nil
+		}
+		closed := exceptInts(ports, busy)
+		if len(closed) == 0 || !time.Now().Before(deadline) {
+			return closed
+		}
+		select {
+		case <-ctx.Done():
+			return closed
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+// closedPortsNote says why a service that was just started is not answering:
+// either frps is up and a port stayed closed, or it has already quit. Both
+// times the log is where the reason is.
+func closedPortsNote(closed []int, state svcState) string {
+	ports := fmt.Sprintf("端口 %s 在 %d 秒内没有监听", joinInts(closed), int(serviceReadyTimeout/time.Second))
+	switch {
+	case state.restarts > 0:
+		return fmt.Sprintf("%s，frps 启动后退出，systemd 已自动重启 %d 次（当前状态 %s）；请查看 frps 日志",
+			ports, state.restarts, state.word())
+	case state.quit():
+		return fmt.Sprintf("%s，服务当前状态为 %s（启动后已退出）；请查看 frps 日志", ports, state.word())
+	}
+	return ports + "；请确认配置里的端口，或查看 frps 日志"
+}
+
+// svcState is what systemd says of a service right after it was started.
+type svcState struct {
+	active   string // ActiveState: active, activating, failed, inactive...
+	sub      string // SubState: running, auto-restart, dead...
+	result   string // Result: success, exit-code, signal...
+	restarts int    // NRestarts: automatic restarts so far
+	known    bool   // systemd answered
+}
+
+// word names the state for an operator.
+func (s svcState) word() string {
+	if !s.known {
+		return "未知"
+	}
+	if s.sub != "" && s.sub != s.active {
+		return s.active + "(" + s.sub + ")"
+	}
+	return s.active
+}
+
+// quit reports whether the service has ended since it was started. One that
+// keeps crashing is "active" for an instant between two restarts, so the
+// restarts and the last result count as much as the state of the moment.
+func (s svcState) quit() bool {
+	return s.known && (s.restarts > 0 || (s.result != "" && s.result != "success") ||
+		s.active == "failed" || s.active == "inactive")
+}
+
+// parseServiceState reads what `systemctl show -p ...` printed.
+func parseServiceState(out string) svcState {
+	var s svcState
+	for _, line := range strings.Split(out, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "ActiveState":
+			s.active, s.known = v, true
+		case "SubState":
+			s.sub = v
+		case "Result":
+			s.result = v
+		case "NRestarts":
+			s.restarts = scanAtoi(v)
+		}
+	}
+	return s
+}
+
+// serviceStateOf asks systemd what became of the service, and does not know
+// where systemd has no answer.
+func serviceStateOf(ctx context.Context, r remoteRunner, svc string) svcState {
+	res, err := r.Run(ctx, "systemctl show "+sq(svc)+" -p ActiveState -p SubState -p Result -p NRestarts 2>/dev/null || true")
+	if err != nil {
+		return svcState{}
+	}
+	return parseServiceState(res.Output())
+}
+
+// servicePorts returns the ports a start waits for: the bind port and the
+// dashboard port, those set among them.
+func servicePorts(bind, dashboard int) []int {
+	var ports []int
+	for _, p := range []int{bind, dashboard} {
+		if p > 0 && p <= 65535 {
+			ports = append(ports, p)
+		}
+	}
+	return ports
+}
+
+// portOr takes the port the new config names, and falls back to the one on
+// record only where the config says nothing about it. A config that names 0
+// has turned that listener off, and nothing is waited for.
+func portOr(named *int, recorded int) int {
+	if named != nil {
+		return *named
+	}
+	return recorded
 }
 
 func RemoteLogs(ctx context.Context, st *store.Store, n *store.Node, lines int) (string, error) {
@@ -671,16 +1111,21 @@ func RemoteWriteConfig(ctx context.Context, st *store.Store, n *store.Node, cont
 	if err := sshc.WriteFile(ctx, cfgPath, []byte(content), 0o600, true, sudoPass); err != nil {
 		return err
 	}
+	parsed := frp.ParseServerTOML(content)
+	var closed []int // ports frps did not open again after the restart
 	if restart {
 		res, err := sshc.RunSudo(ctx, fmt.Sprintf("systemctl restart %s && systemctl is-active %s", svc, svc), sudoPass)
 		if err != nil || !res.OK() {
 			return fmt.Errorf("重启 frps 失败: %v %s", err, res.Output())
 		}
+		// The page that saved the config looks at the node as soon as this
+		// returns. Wait for the ports the new config names before it does.
+		closed = waitServiceListening(ctx, sshc, servicePorts(
+			portOr(parsed.BindPort, n.BindPort), portOr(parsed.DashboardPort, n.DashboardPort)))
 	}
 
 	// Sync key connection/dashboard fields parsed from the new frps.toml back into
 	// the local store so subsequent Dashboard queries and new clients stay aligned.
-	parsed := frp.ParseServerTOML(content)
 	var encDashPass, encToken store.Secret
 	if parsed.DashboardPass != nil {
 		if encDashPass, err = st.Encrypt(*parsed.DashboardPass); err != nil {
@@ -728,6 +1173,9 @@ func RemoteWriteConfig(ctx context.Context, st *store.Store, n *store.Node, cont
 		}
 		return nil
 	})
+	if len(closed) > 0 {
+		return fmt.Errorf("frps.toml 已保存并重启了 frps，但%s", closedPortsNote(closed, serviceStateOf(ctx, sshc, svc)))
+	}
 	return nil
 }
 

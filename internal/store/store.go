@@ -37,6 +37,7 @@ type Node struct {
 	Name string `json:"name"`
 
 	Host         string `json:"host"`
+	Local        bool   `json:"local,omitempty"` // frps deployed on the machine frpdeck runs on: no SSH, ops run locally
 	SSHPort      int    `json:"sshPort"`
 	SSHUser      string `json:"sshUser"`
 	SSHPassword  Secret `json:"sshPassword,omitempty"`
