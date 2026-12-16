@@ -76,8 +76,8 @@ func (r Result) Output() string {
 
 func (r Result) OK() bool { return r.ExitCode == 0 }
 
-// Dial opens an SSH connection using password, explicit private key, or the
-// local ssh-agent / default keys, in that order of preference.
+// Dial opens an SSH connection using an explicit private key, a password, or
+// the local ssh-agent and default keys, in that order of preference.
 func Dial(ctx context.Context, t Target) (*Client, error) {
 	if t.Host == "" {
 		return nil, errors.New("ssh: host is required")
@@ -86,10 +86,11 @@ func Dial(ctx context.Context, t Target) (*Client, error) {
 		t.Timeout = 15 * time.Second
 	}
 
-	auths, err := buildAuths(t)
+	auths, closeAgent, err := buildAuths(t)
 	if err != nil {
 		return nil, err
 	}
+	defer closeAgent()
 	if len(auths) == 0 {
 		return nil, errors.New("ssh: no authentication method available (provide a password, a private key, or start ssh-agent)")
 	}
@@ -134,7 +135,11 @@ func friendlyDialError(err error, t Target) error {
 	msg := err.Error()
 	switch {
 	case strings.Contains(msg, "unable to authenticate"):
-		return fmt.Errorf("SSH 认证失败 (%s@%s)：请检查用户名、密码或私钥是否正确，以及目标是否允许该登录方式", t.user(), t.addr())
+		return fmt.Errorf("SSH 认证失败 (%s@%s)：%s", t.user(), t.addr(), authFailureReason(msg, t))
+	case strings.Contains(strings.ToLower(msg), "too many authentication"):
+		// The server cut the session after its limit of tries: what an
+		// ssh-agent with many keys runs into.
+		return fmt.Errorf("SSH 认证次数超限 (%s@%s)：目标机在多次尝试后断开了连接；本机 ssh-agent 里的密钥很多时，请用私钥文件或密码指定一种登录方式", t.user(), t.addr())
 	case strings.Contains(msg, "connection refused"):
 		return fmt.Errorf("SSH 连接被拒绝 (%s)：端口未开放或 sshd 未运行", t.addr())
 	case strings.Contains(msg, "i/o timeout"), strings.Contains(msg, "connection timed out"):
@@ -145,19 +150,62 @@ func friendlyDialError(err error, t Target) error {
 	return fmt.Errorf("SSH 连接失败 (%s): %w", t.addr(), err)
 }
 
-func buildAuths(t Target) ([]ssh.AuthMethod, error) {
-	var auths []ssh.AuthMethod
+// authFailureReason says which of the credentials the server refused, from
+// what this connection offered and which methods the server let it try.
+func authFailureReason(msg string, t Target) string {
+	// "ssh: unable to authenticate, attempted methods [none publickey], ...":
+	// a method the server never offered is not in that list.
+	tried := msg
+	if i := strings.Index(msg, "attempted methods"); i >= 0 {
+		tried = msg[i+len("attempted methods"):]
+	}
+	triedKey := strings.Contains(tried, "publickey")
+	triedPassword := strings.Contains(tried, "password") || strings.Contains(tried, "keyboard-interactive")
+	key, hasKey := "", t.PrivateKey != ""
+	if hasKey {
+		if signer, err := ParseKey(t.PrivateKey, t.KeyPassphrase); err == nil {
+			key = ssh.FingerprintSHA256(signer.PublicKey())
+		}
+	}
+	switch {
+	case hasKey && t.Password != "":
+		switch {
+		case triedKey && triedPassword:
+			return fmt.Sprintf("私钥（%s）和密码都被目标机拒绝；请检查用户名，以及目标机是否允许这两种登录方式", key)
+		case triedKey:
+			return fmt.Sprintf("私钥（%s）被目标机拒绝，并且服务器不接受密码登录", key)
+		case triedPassword:
+			return "密码被目标机拒绝，并且服务器不接受私钥登录"
+		}
+		return "目标机不接受私钥或密码登录"
+	case hasKey:
+		if !triedKey {
+			return "目标机不接受私钥登录（sshd 未开启 PubkeyAuthentication，或对该用户关闭了）"
+		}
+		return fmt.Sprintf("目标机拒绝了这把私钥（%s）；请确认目标机 ~/.ssh/authorized_keys 里有它对应的公钥，用户名和端口正确", key)
+	case t.Password != "":
+		if !triedPassword {
+			return "目标机不接受密码登录（sshd 未开启 PasswordAuthentication；只允许私钥登录的主机请改用私钥）"
+		}
+		return "密码被目标机拒绝；请检查用户名和密码"
+	default:
+		if !triedKey {
+			return "目标机不接受私钥登录；请改用密码"
+		}
+		return "本机 ssh-agent 和 ~/.ssh 下的默认密钥都不被目标机认可；请提供私钥文件或密码"
+	}
+}
+
+// buildAuths lists the ways the connection may log in, in the order to try
+// them. closeAgent closes the connection to the local ssh-agent, if one was
+// opened; the caller calls it once the handshake is over.
+func buildAuths(t Target) (auths []ssh.AuthMethod, closeAgent func(), err error) {
+	closeAgent = func() {}
 
 	if t.PrivateKey != "" {
-		var signer ssh.Signer
-		var err error
-		if t.KeyPassphrase != "" {
-			signer, err = ssh.ParsePrivateKeyWithPassphrase([]byte(t.PrivateKey), []byte(t.KeyPassphrase))
-		} else {
-			signer, err = ssh.ParsePrivateKey([]byte(t.PrivateKey))
-		}
+		signer, err := ParseKey(t.PrivateKey, t.KeyPassphrase)
 		if err != nil {
-			return nil, fmt.Errorf("解析 SSH 私钥失败: %w", err)
+			return nil, nil, err
 		}
 		auths = append(auths, ssh.PublicKeys(signer))
 	}
@@ -173,12 +221,14 @@ func buildAuths(t Target) ([]ssh.AuthMethod, error) {
 	}
 
 	if t.PrivateKey == "" {
-		// ssh-agent: collect signers eagerly and close the agent socket right
-		// away so long-running frpdeck serve does not leak file descriptors.
+		// ssh-agent. The agent's signers sign through the connection to it, so
+		// that connection stays open for the handshake; Dial closes it as soon
+		// as the handshake is over, so a long-running frpdeck serve does not
+		// leak the descriptor.
 		if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
-			if conn, err := net.Dial("unix", sock); err == nil {
+			if conn, dialErr := net.Dial("unix", sock); dialErr == nil {
+				closeAgent = func() { _ = conn.Close() }
 				signers, signErr := agent.NewClient(conn).Signers()
-				_ = conn.Close()
 				if signErr == nil && len(signers) > 0 {
 					auths = append(auths, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
 						return signers, nil
@@ -201,7 +251,7 @@ func buildAuths(t Target) ([]ssh.AuthMethod, error) {
 			auths = append(auths, ssh.PublicKeys(signer))
 		}
 	}
-	return auths, nil
+	return auths, closeAgent, nil
 }
 
 func hostKeyCallback(t Target) ssh.HostKeyCallback {
@@ -345,6 +395,15 @@ func (c *Client) IsRoot(ctx context.Context) (bool, error) {
 	return isRoot, nil
 }
 
+// ErrSudoPasswordRequired is returned by RunSudo when the SSH user is not
+// root, has no passwordless sudo and no sudo password was supplied. Callers
+// that can work with less privilege may fall back to a plain Run.
+var ErrSudoPasswordRequired = errors.New("目标机 sudo 需要密码：请提供 sudo 密码（SSH 用户不是 root 时）")
+
+// ErrSudoDenied is returned by RunSudo when the supplied sudo password was
+// rejected or the user is not allowed to run sudo at all.
+var ErrSudoDenied = errors.New("sudo 密码错误或该用户无 sudo 权限")
+
 // RunSudo runs a command as root. It uses plain execution for root users,
 // passwordless sudo when available, and `sudo -S` with the supplied password.
 func (c *Client) RunSudo(ctx context.Context, cmd, password string) (Result, error) {
@@ -379,20 +438,22 @@ func (c *Client) RunSudo(ctx context.Context, cmd, password string) (Result, err
 		return res, nil
 	}
 	if password == "" {
-		return Result{}, errors.New("目标机 sudo 需要密码：请提供 sudo 密码（SSH 用户不是 root 时）")
+		return Result{}, ErrSudoPasswordRequired
 	}
 	// Use -S to read the password from stdin, then the command body.
 	res, err := c.RunInput(ctx, "sudo -S -p '' -- bash -lc "+shellQuote(cmd), password+"\n")
 	if err != nil {
 		return res, err
 	}
-	if !res.OK() && looksLikeSudoAuthError(res.Stderr) {
-		return res, errors.New("sudo 密码错误或该用户无 sudo 权限")
+	if !res.OK() && LooksLikeSudoAuthError(res.Stderr) {
+		return res, ErrSudoDenied
 	}
 	return res, nil
 }
 
-func looksLikeSudoAuthError(stderr string) bool {
+// LooksLikeSudoAuthError reports whether a failed sudo run says so because the
+// password was rejected or the user may not use sudo at all.
+func LooksLikeSudoAuthError(stderr string) bool {
 	s := strings.ToLower(stderr)
 	return strings.Contains(s, "incorrect password") ||
 		strings.Contains(s, "sorry, try again") ||
