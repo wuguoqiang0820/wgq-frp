@@ -132,6 +132,7 @@ func TestSubcommandsRejectAnUnknownFlag(t *testing.T) {
 		{"client", "stop", "x"}, {"client", "reload", "x"}, {"client", "logs", "x"}, {"client", "toml", "x"},
 		{"client", "install-script", "x"}, {"client", "deploy-local", "x"}, {"client", "local", "x", "status"},
 		{"settings", "set"}, {"auth", "init-password"}, {"auth", "set-password"},
+		{"skill", "install"}, {"skill", "show"}, {"skill"},
 	} {
 		code, out, errOut := runCLI(t, append(args, "--no-such-flag")...)
 		if code != ExitUsage && code != ExitOK {

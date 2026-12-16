@@ -23,9 +23,10 @@ Linux 单二进制一体化 **FRP 部署器 + 服务端管理器 + 内置/本地
    - **一键部署为本机 Linux `systemd` 常驻服务**：支持免 root 的用户级 `--mode user`（默认）与系统级 `--mode system`，并支持状态查看、推送最新配置同步重启、启停与一键卸载；内置与本地服务互斥切换，避免重复连接与端口冲突
    - **跨机部署导出**：支持导出标准 `frpc.toml` 与独立 `install-frpc.sh` 脚本
 
-4. **面向 AI Agent 的结构化 CLI & REST API**
+4. **面向 AI Agent 的结构化 CLI、Agent Skill 与 REST API**
    - 所有命令支持 `--json` 输出统一信封 `{"ok": true, "data": ...}` / `{"ok": false, "error": ..., "code": ...}` 与稳定退出码（`0` 成功、`1` 一般错误、`2` 参数错误、`3` 认证错误、`4` 网络/SSH 错误、`5` 不存在、`6` 资源冲突）；私钥文件用不了退出 `2`，私钥已加密而口令缺失或错误退出 `3`，这两种情况都不会去连接目标机
-   - 提供 `frpdeck schema --json` 供 Agent 自动发现全部命令、参数类型与必填项
+   - 提供 `frpdeck schema --json` 供 Agent 自动发现全部命令、参数类型与必填项，`frpdeck schema server deploy` 只看其中一条
+   - **Agent Skill**：`frpdeck skill install` 一条命令，把写给 Agent 的操作手册（`SKILL.md` 与参考文件）装进 Claude Code、Codex、Cursor、Gemini CLI 等 AI Agent 的技能目录，之后让 Agent 自己完成部署、纳管和隧道配置（详见下文「Agent Skill」）
    - CLI 与 Web UI 共享加密本地状态（`~/.frpdeck/state.json`，凭证 AES-256-GCM 加密，flock 并发安全）
 
 5. **安全与可靠性**
@@ -172,8 +173,9 @@ FRPDECK_SSH_KEY_PASS='***' ./bin/frpdeck server scan --host 1.2.3.4 --user root 
 ## Agent / CLI 常用命令示例
 
 ```bash
-# 1. Agent 自发现全部命令规范
+# 1. Agent 自发现命令规范：全部命令，或只看其中一条
 ./bin/frpdeck schema --json
+./bin/frpdeck schema server deploy
 
 # 2. SSH 一键部署服务端（返回 Node ID、Token、Dashboard 地址与账密）
 ./bin/frpdeck server deploy \
@@ -225,7 +227,82 @@ FRPDECK_SSH_KEY_PASS='***' ./bin/frpdeck server scan --host 1.2.3.4 --user root 
 ./bin/frpdeck client toml local-dev
 ./bin/frpdeck client install-script local-dev > install-frpc.sh
 
+# 10. 给 AI Agent 安装 Agent Skill
+./bin/frpdeck skill
+./bin/frpdeck skill install
 ```
+
+## Agent Skill：让 AI Agent 自己操作 frpdeck
+
+Skill 是一份写给 Agent 的操作手册（`SKILL.md`，加上 `references/` 下按需读取的参考文件），随二进制一起发布，讲的就是这个版本的 CLI：怎样按退出码决定下一步、部署前先探查、哪些操作要先问用户、SSH 登录与隧道怎么配、出问题查哪里。装好之后，对 Agent 说“帮我把 frps 部署到这台机器”或“把本地 3000 端口穿透出去”，它自己运行 `frpdeck` 完成。
+
+### 安装
+
+```bash
+frpdeck skill            # 安装指引：各 Agent 的技能目录，装好后怎么调用
+frpdeck skill install    # 装进本机已安装的全部 Agent（按 ~/.claude、~/.codex 这类目录自动识别）
+```
+
+`frpdeck skill install` 不带参数就会找出本机所有的 Agent 并逐个安装，输出里写明装到了哪里、这个 Agent 怎样调用：
+
+| Agent | `--agent` | 个人技能目录 | 项目级目录 |
+| --- | --- | --- | --- |
+| Claude Code | `claude` | `~/.claude/skills` | `.claude/skills` |
+| Codex | `codex` | `~/.agents/skills` | `.agents/skills` |
+| Gemini CLI | `gemini` | `~/.gemini/skills` | `.agents/skills` |
+| Cursor | `cursor` | `~/.cursor/skills` | `.agents/skills` |
+| GitHub Copilot | `copilot` | `~/.copilot/skills` | `.agents/skills` |
+| OpenCode | `opencode` | `~/.config/opencode/skills` | `.agents/skills` |
+| Goose | `goose` | `~/.config/goose/skills` | `.agents/skills` |
+| Amp | `amp` | `~/.config/agents/skills` | `.agents/skills` |
+| Crush | `crush` | `~/.config/crush/skills` | `.crush/skills` |
+| Windsurf | `windsurf` | `~/.codeium/windsurf/skills` | `.windsurf/skills` |
+| Kiro | `kiro` | `~/.kiro/skills` | `.kiro/skills` |
+| Qoder | `qoder` | `~/.qoder/skills` | `.qoder/skills` |
+| Trae | `trae` | `~/.trae/skills` | `.trae/skills` |
+| Qwen Code | `qwen` | `~/.qwen/skills` | `.qwen/skills` |
+| Factory Droid | `droid` | `~/.factory/skills` | `.agents/skills` |
+| Cline | `cline` | `~/.agents/skills` | `.agents/skills` |
+| Kimi Code | `kimi` | `~/.agents/skills` | `.agents/skills` |
+
+目录以 `frpdeck skill` 的输出为准（设置了 `$CLAUDE_CONFIG_DIR`、`$XDG_CONFIG_HOME` 这类变量时上表会随之变化）。
+
+- **只装一个 Agent**：`frpdeck skill install --agent claude`
+- **项目级安装**：`frpdeck skill install --dir .claude/skills`。技能目录在仓库里，随仓库提交，克隆了仓库的成员各自的 Agent 直接可用；上表「项目级目录」一列是各 Agent 在仓库里找技能的位置
+- **升级**：frpdeck 升级后重新执行 `frpdeck skill install --force`，用新版手册替换旧文件。目录里已有内容不同的同名文件时默认拒绝、退出 `6`（`--json` 的 `details.differing` 列出是哪些文件），不会悄悄覆盖你改过的内容
+- **卸载**：删除对应的技能目录，例如 `~/.claude/skills/frpdeck`
+
+Claude Code 当前会话就能用（对话里输入 `/frpdeck`，或直接提需求）；Codex 会自动识别新技能，在请求里提到 frpdeck 或输入 `$frpdeck`；其余 Agent 重新打开会话后按技能名 `frpdeck` 调用。
+
+### 不安装也能用
+
+```bash
+frpdeck skill show                        # 输出 SKILL.md，让 Agent 读完照做
+frpdeck skill show references/tunnels.md  # 输出其中一份参考文件
+```
+
+也可以把安装交给 Agent：在对话里说“运行 `frpdeck skill`，按指引把这个 Skill 装好”，或者直接让它执行 `frpdeck skill install`。
+
+### Skill 里写了什么
+
+`SKILL.md` 是主手册，只讲做法和判断，命令和参数以 `frpdeck schema` 为准：
+
+- 四条基本规则：带 `--json` 运行并按退出码分支、先看已有状态再动手、`--local` 指的是运行命令的那台机器
+- 退出码对照表：每个退出码对应的下一步
+- 部署流程：检查私钥 → 带着部署参数先探查 → 按顺序读探查结果 → 已有 frps 时先和用户确认 → 部署 → 验活 → 汇报
+- 纳管已有 frps、节点运维、隧道入口
+- 要先问用户的操作：`--force` 覆盖部署（会停掉目标上原有的 `frps` 并取消它的开机自启）、停止/重启/卸载服务、删除客户端等
+
+细节放在按需读取的参考文件里：
+
+| 文件 | 内容 |
+| --- | --- |
+| `references/ssh-access.md` | SSH 登录方式、私钥格式、非 root 与 sudo、登录失败的排查、凭证保存 |
+| `references/tunnels.md` | 隧道类型与参数、运行方式（内置 frpc 或 systemd）、验证与排错 |
+| `references/troubleshooting.md` | 下载失败、部署后连不上、隧道不通、退出码 6 的分析 |
+| `references/rest-api.md` | REST API 路由与 CLI 命令对照 |
+
+Skill 正文用中文写，`description` 同样用中文并带上 frp、frps、frpc、frpdeck、内网穿透等触发词，中文对话直接能触发；命令名、标志和输出字段名保持二进制里的英文写法。
 
 ## HTTP REST API 认证（供远程 Agent 操控）
 

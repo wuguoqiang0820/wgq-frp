@@ -18,6 +18,7 @@ import (
 
 	"frpdeck/internal/app"
 	"frpdeck/internal/deploy"
+	"frpdeck/internal/skill"
 	"frpdeck/internal/sshx"
 	"frpdeck/internal/store"
 	"frpdeck/internal/web"
@@ -84,7 +85,9 @@ func Run(args []string) int {
 	case "version":
 		return emitOK(opts, map[string]any{"version": Version, "os": "linux"}, fmt.Sprintf("frpdeck %s\n", Version))
 	case "schema":
-		return emitOK(opts, commandSchema(), "")
+		return cmdSchema(opts, subArgs)
+	case "skill":
+		return cmdSkill(skill.MachineEnv(), opts, subArgs)
 	}
 
 	dir := opts.Home
@@ -1285,7 +1288,7 @@ func printRootHelp() {
 
 核心命令:
   serve                  启动 Web 控制台与 REST API (--addr 127.0.0.1:17500)
-  schema                 输出面向 AI Agent 的完整命令清单与参数规范 (JSON)
+  schema [command...]   输出面向 AI Agent 的完整命令清单与参数规范 (JSON)；带命令只看那几条，如 schema server deploy
   version                显示版本号
   auth                   管理本地管理员密码与 API Token
   settings               读取/修改默认 frp 版本与镜像源
@@ -1325,6 +1328,11 @@ func printRootHelp() {
   client install-script <id> 输出跨机独立部署 bash 脚本
   client deploy-local <id>   一键将客户端部署为本机 Linux systemd 常驻服务
   client local <id> <status|start|stop|restart|sync|uninstall> 操控本机 systemd 客户端
+
+Agent Skill (让 AI Agent 照着手册自己操作 frpdeck):
+  frpdeck skill                    安装指引：各 Agent 的技能目录，以及装好后如何调用
+  frpdeck skill install            装进 AI Agent 的技能目录（自动识别本机的 Agent；--agent <key> / --dir <技能目录> / --force）
+  frpdeck skill show [file]        直接输出 SKILL.md 或一份参考文件，不安装也能让 Agent 读取
 
 SSH 登录 (deploy / scan / test-ssh / login / update 通用):
   --key-file, --ssh-key-file <path>  私钥文件：云厂商的 .pem (PKCS#1)、OpenSSH、PKCS#8；RSA / ECDSA / Ed25519
@@ -1366,11 +1374,26 @@ func commandSchema() map[string]any {
 		"exitCodeNotes": []string{
 			"server deploy exits 6 when the target already runs an frps or a port is taken (details.scan then holds the probe; --force overrides what it can).",
 			"A private key that cannot be used (wrong file, unsupported format, damaged) exits 2; an encrypted key whose passphrase is missing or wrong exits 3. Neither reaches the network.",
+			"schema exits 5 when the words after it begin no command.",
+			"skill install exits 6 when a file of the skill is in the directory with other content (details.differing names the files), unless --force.",
 		},
 		"sshAuth": "SSH login by private key file (--key-file: a cloud vendor's .pem in PKCS#1, OpenSSH, or PKCS#8; RSA / ECDSA / Ed25519; plain or encrypted, the passphrase in --key-pass or $FRPDECK_SSH_KEY_PASS), by password, or, when neither is given, by the local ssh-agent and the default keys in ~/.ssh. With a key and a password both, the key is tried first. Use `server key-info` to check a key file and get the public key line for the target's authorized_keys.",
+		"skill":   skill.Info(skill.MachineEnv(), Version),
 		"commands": []map[string]any{
 			{"command": "version", "summary": "Print frpdeck version and OS target."},
 			{"command": "schema", "summary": "Emit this machine-readable command schema for AI agents."},
+			{"command": "schema [command...]", "summary": "Emit only the commands that the words begin, by their leading words: `schema server deploy` is the entry of that one command, `schema client` everyone under client."},
+			{"command": "skill", "summary": "Print the install guide of frpdeck's Agent Skill: which AI agent loads skills from which directory, and how it picks a new skill up. skill is the same as JSON."},
+			{
+				"command": "skill install",
+				"summary": "Install frpdeck's Agent Skill (SKILL.md and the reference files of skill.files) where an AI agent loads its skills from, as skill.agents says: for every agent found on this machine, for one with --agent, or into the directory --dir names (a repository's project-level skills directory, for example).",
+				"flags": []flagSpec{
+					fspec("--agent", "string", false, "Install for this agent only (a key of skill.agents)"),
+					fspec("--dir", "string", false, "A skills directory; the skill goes into its frpdeck/ subdirectory"),
+					fspec("--force", "bool", false, "Replace files of the skill that have other content"),
+				},
+			},
+			{"command": "skill show [file]", "summary": "Print SKILL.md, the Agent Skill that teaches an agent to operate frpdeck, or one of its files (skill.files): to be read at once, without installing."},
 			{
 				"command": "serve",
 				"summary": "Start the embedded Web UI + JSON REST API daemon (auto-starts clients marked autoStart).",
