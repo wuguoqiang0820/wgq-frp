@@ -18,6 +18,7 @@ import (
 
 	"frpdeck/internal/app"
 	"frpdeck/internal/deploy"
+	"frpdeck/internal/sshx"
 	"frpdeck/internal/store"
 	"frpdeck/internal/web"
 )
@@ -40,11 +41,27 @@ type GlobalOpts struct {
 	JSON bool
 }
 
+// stdout and stderr are where the commands write; tests put their own in place.
+var (
+	stdout io.Writer = os.Stdout
+	stderr io.Writer = os.Stderr
+)
+
 type Envelope struct {
-	OK    bool   `json:"ok"`
-	Data  any    `json:"data,omitempty"`
-	Error string `json:"error,omitempty"`
-	Code  int    `json:"code,omitempty"`
+	OK      bool   `json:"ok"`
+	Data    any    `json:"data,omitempty"`
+	Error   string `json:"error,omitempty"`
+	Code    int    `json:"code,omitempty"`
+	Details any    `json:"details,omitempty"` // structured payload of an error, e.g. details.scan
+}
+
+// scanDetails returns {"scan": ...} for errors that carry a pre-deploy probe.
+func scanDetails(err error) any {
+	var se *deploy.ServerExistsError
+	if errors.As(err, &se) {
+		return map[string]any{"scan": se.Scan}
+	}
+	return nil
 }
 
 func Run(args []string) int {
@@ -161,7 +178,7 @@ func cmdServe(svc *app.Service, opts GlobalOpts, args []string) int {
 	defer stop()
 
 	go svc.StartAutoStartClients(ctx, func(f string, a ...any) {
-		fmt.Fprintf(os.Stderr, "[autostart] "+f+"\n", a...)
+		fmt.Fprintf(stderr, "[autostart] "+f+"\n", a...)
 	})
 
 	go func() {
@@ -171,9 +188,9 @@ func cmdServe(svc *app.Service, opts GlobalOpts, args []string) int {
 		_ = httpSrv.Shutdown(shCtx)
 	}()
 
-	fmt.Fprintf(os.Stderr, "frpdeck v%s listening on http://%s\n", Version, *addr)
-	fmt.Fprintf(os.Stderr, "Data dir : %s\n", svc.Store.Dir())
-	fmt.Fprintf(os.Stderr, "API token: %s (saved at %s)\n", tok, svc.Store.TokenPath())
+	fmt.Fprintf(stderr, "frpdeck v%s listening on http://%s\n", Version, *addr)
+	fmt.Fprintf(stderr, "Data dir : %s\n", svc.Store.Dir())
+	fmt.Fprintf(stderr, "API token: %s (saved at %s)\n", tok, svc.Store.TokenPath())
 
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return emitErr(opts, ExitGeneral, err.Error())
@@ -259,14 +276,18 @@ func cmdSettings(svc *app.Service, opts GlobalOpts, args []string) int {
 
 func cmdServer(svc *app.Service, opts GlobalOpts, args []string) int {
 	if len(args) == 0 {
-		return emitErr(opts, ExitUsage, "用法: frpdeck server <deploy|test-ssh|login|list|get|update|credentials|status|clear-offline|service|logs|config-get|config-set|probe|delete>")
+		return emitErr(opts, ExitUsage, "用法: frpdeck server <deploy|scan|test-ssh|key-info|login|list|get|update|credentials|status|clear-offline|service|logs|config-get|config-set|probe|delete>")
 	}
 	ctx := context.Background()
 	switch args[0] {
 	case "deploy":
 		return cmdServerDeploy(ctx, svc, opts, args[1:])
+	case "scan":
+		return cmdServerScan(ctx, svc, opts, args[1:])
 	case "test-ssh":
 		return cmdServerTestSSH(ctx, svc, opts, args[1:])
+	case "key-info":
+		return cmdServerKeyInfo(opts, args[1:])
 	case "login":
 		return cmdServerLogin(ctx, svc, opts, args[1:])
 	case "update":
@@ -284,8 +305,16 @@ func cmdServer(svc *app.Service, opts GlobalOpts, args []string) int {
 			b.WriteString("(无纳管服务端节点)\n")
 		} else {
 			for _, n := range nodes {
-				fmt.Fprintf(&b, "%s\t%s\t%s:%d\tdashboard=:%d\tv%s\tssh=%v\n",
-					n.ID, n.Name, n.Host, n.BindPort, n.DashboardPort, n.FrpVersion, n.HasSSH)
+				via := "ssh"
+				if n.Local {
+					via = "local"
+				} else if !n.HasSSH {
+					via = "dashboard-only"
+				} else if n.SSHAuth != "" {
+					via = "ssh(" + n.SSHAuth + ")"
+				}
+				fmt.Fprintf(&b, "%s\t%s\t%s:%d\tdashboard=:%d\tv%s\t%s\n",
+					n.ID, n.Name, n.Host, n.BindPort, n.DashboardPort, n.FrpVersion, via)
 			}
 		}
 		return emitOK(opts, nodes, b.String())
@@ -364,7 +393,7 @@ func cmdServer(svc *app.Service, opts GlobalOpts, args []string) int {
 		}
 		out, err := deploy.RemoteServiceAction(ctx, svc.Store, n, pos[1])
 		if err != nil {
-			return emitErr(opts, ExitNetwork, err.Error())
+			return emitErr(opts, codeForKeyOr(err, ExitNetwork), keyError(err, "").Error())
 		}
 		removed := false
 		if pos[1] == "uninstall" && *removeRecord {
@@ -387,7 +416,7 @@ func cmdServer(svc *app.Service, opts GlobalOpts, args []string) int {
 		}
 		out, err := deploy.RemoteLogs(ctx, svc.Store, n, *lines)
 		if err != nil {
-			return emitErr(opts, ExitNetwork, err.Error())
+			return emitErr(opts, codeForKeyOr(err, ExitNetwork), keyError(err, "").Error())
 		}
 		return emitOK(opts, map[string]any{"nodeId": n.ID, "logs": out}, out)
 
@@ -401,7 +430,7 @@ func cmdServer(svc *app.Service, opts GlobalOpts, args []string) int {
 		}
 		content, err := deploy.RemoteReadConfig(ctx, svc.Store, n)
 		if err != nil {
-			return emitErr(opts, ExitNetwork, err.Error())
+			return emitErr(opts, codeForKeyOr(err, ExitNetwork), keyError(err, "").Error())
 		}
 		return emitOK(opts, map[string]any{"nodeId": n.ID, "configPath": n.ConfigPath, "content": content}, content)
 
@@ -476,15 +505,16 @@ func cmdServerDeploy(ctx context.Context, svc *app.Service, opts GlobalOpts, arg
 	fs := newFlagSet("server deploy")
 	req := deploy.ServerRequest{SaveSSH: true}
 	var keyFile string
+	fs.BoolVar(&req.Local, "local", false, "Deploy on the machine frpdeck itself runs on (no SSH); --host then only names the address clients use")
 	fs.StringVar(&req.Name, "name", "", "Display name")
-	fs.StringVar(&req.Host, "host", "", "Target server IP/domain")
+	fs.StringVar(&req.Host, "host", "", "Target server IP/domain (with --local: this machine's address for clients and the dashboard link, default 127.0.0.1)")
 	fs.IntVar(&req.SSHPort, "ssh-port", 22, "SSH port")
 	fs.StringVar(&req.SSHUser, "user", "root", "SSH user")
-	fs.StringVar(&req.SSHPassword, "password", "", "SSH password")
-	fs.StringVar(&keyFile, "key-file", "", "SSH private key path")
-	fs.StringVar(&req.SSHKey, "key", "", "SSH private key content")
-	fs.StringVar(&req.SSHKeyPass, "key-pass", "", "SSH key passphrase")
-	fs.StringVar(&req.SudoPassword, "sudo-password", "", "Sudo password")
+	fs.StringVar(&req.SSHPassword, "password", "", "SSH password (tried after the private key when both are given)")
+	keyFileFlags(fs, &keyFile)
+	fs.StringVar(&req.SSHKey, "key", "", "SSH private key content instead of a file")
+	keyPassFlags(fs, &req.SSHKeyPass)
+	fs.StringVar(&req.SudoPassword, "sudo-password", "", "Sudo password (remote: defaults to SSH password; local: needed unless frpdeck runs as root or has passwordless sudo)")
 	fs.BoolVar(&req.SSHInsecure, "insecure", false, "Skip SSH host key check")
 	fs.BoolVar(&req.SaveSSH, "save-ssh", true, "Save encrypted SSH credentials for later ops")
 
@@ -500,9 +530,10 @@ func cmdServerDeploy(ctx context.Context, svc *app.Service, opts GlobalOpts, arg
 	fs.IntVar(&req.VhostHTTPSPort, "vhost-https-port", 0, "vhostHTTPSPort")
 	fs.StringVar(&req.SubdomainHost, "subdomain-host", "", "subDomainHost")
 	fs.StringVar(&req.AllowPorts, "allow-ports", "", "Allowed port ranges e.g. 20000-30000")
-	fs.StringVar(&req.InstallDir, "install-dir", "/opt/frpdeck-frps", "Remote install dir")
-	fs.StringVar(&req.ServiceName, "service-name", "frps", "Remote systemd service name")
+	fs.StringVar(&req.InstallDir, "install-dir", "/opt/frpdeck-frps", "Install dir on the target (remote host, or this machine with --local)")
+	fs.StringVar(&req.ServiceName, "service-name", "frps", "systemd service name on the target")
 	fs.BoolVar(&req.OpenFirewall, "open-firewall", true, "Attempt to open ufw/firewalld ports")
+	fs.BoolVar(&req.Force, "force", false, "Deploy although frps already exists on the target: back up, then stop the old frps that conflicts")
 
 	if err := fs.Parse(args); err != nil {
 		return emitErr(opts, ExitUsage, err.Error())
@@ -510,21 +541,41 @@ func cmdServerDeploy(ctx context.Context, svc *app.Service, opts GlobalOpts, arg
 	if fs.NArg() > 0 {
 		return emitErr(opts, ExitUsage, "多余的位置参数: "+strings.Join(fs.Args(), " "))
 	}
-	if keyFile != "" {
-		b, err := os.ReadFile(keyFile)
-		if err != nil {
-			return emitErr(opts, ExitUsage, fmt.Sprintf("读取私钥文件失败: %v", err))
-		}
-		req.SSHKey = string(b)
+	if code := useKeyFile(opts, keyFile, func(k string) { req.SSHKey = k }); code != ExitOK {
+		return code
 	}
 
 	var emitLog func(string)
 	if !opts.JSON {
-		emitLog = func(line string) { fmt.Fprintln(os.Stderr, line) }
+		emitLog = func(line string) { fmt.Fprintln(stderr, line) }
 	}
 	res, err := deploy.DeployServer(ctx, svc.Store, req, emitLog)
 	if err != nil {
-		return emitErr(opts, ExitNetwork, err.Error())
+		// Exit 6: the target already runs an frps or a port is taken; details.scan says what was found.
+		return emitErrWith(opts, codeForErr(err), keyError(err, keyFile), scanDetails(err))
+	}
+	if !opts.JSON {
+		where := "目标机"
+		if req.Local {
+			where = "本机"
+		}
+		note := ""
+		switch {
+		case res.InPlace:
+			note = where + "上本工具部署的 frps 已就地更新"
+		case res.Forced:
+			// the takeover line below says it
+		case res.Coexisting:
+			note = where + "已有 frps，与本次部署不冲突，已保留"
+		case len(res.ScanSummary) > 0:
+			note = "未发现已有的 frps 服务端"
+		}
+		if note != "" {
+			fmt.Fprintf(stderr, "部署前探查: %s\n", note)
+		}
+		if res.Forced {
+			fmt.Fprintf(stderr, "已接管: 与本次部署冲突的旧 frps 已停用，被替换的文件备份在 %s\n", res.BackupDir)
+		}
 	}
 	human := fmt.Sprintf(`部署成功！
 Node ID        : %s
@@ -542,41 +593,168 @@ Ports To Open  : %s
 	return emitOK(opts, res, human)
 }
 
-func cmdServerTestSSH(ctx context.Context, svc *app.Service, opts GlobalOpts, args []string) int {
-	fs := newFlagSet("server test-ssh")
+// probeFlags are the flags a probe of a planned deploy takes: where to look,
+// how to get in, and what the deploy would use.
+func probeFlags(fs *flag.FlagSet, req *deploy.ServerRequest, keyFile *string) {
+	fs.BoolVar(&req.Local, "local", false, "Probe the machine frpdeck itself runs on (no SSH)")
+	fs.StringVar(&req.Host, "host", "", "Remote host IP/domain (SSH); with --local: the address this machine's frps is reached under")
+	fs.StringVar(&req.SSHUser, "user", "root", "SSH user")
+	fs.IntVar(&req.SSHPort, "ssh-port", 22, "SSH port")
+	fs.StringVar(&req.SSHPassword, "password", "", "SSH password")
+	keyFileFlags(fs, keyFile)
+	keyPassFlags(fs, &req.SSHKeyPass)
+	fs.StringVar(&req.SudoPassword, "sudo-password", "", "Sudo password, for a full (root) probe")
+	fs.BoolVar(&req.SSHInsecure, "insecure", false, "Skip host key verification (SSH only)")
+	fs.IntVar(&req.BindPort, "bind-port", 7000, "Planned frps bindPort")
+	fs.IntVar(&req.DashboardPort, "dashboard-port", 7500, "Planned Dashboard port")
+	fs.StringVar(&req.InstallDir, "install-dir", "/opt/frpdeck-frps", "Planned install dir")
+	fs.StringVar(&req.ServiceName, "service-name", "frps", "Planned systemd service name")
+}
+
+// cmdServerScan only looks: it runs the read-only pre-deploy probe where the
+// flags point at, this machine (--local) or a remote host over SSH, and reports
+// what is there and what would keep a planned deploy from going ahead.
+func cmdServerScan(ctx context.Context, svc *app.Service, opts GlobalOpts, args []string) int {
+	fs := newFlagSet("server scan")
 	var req deploy.ServerRequest
 	var keyFile string
-	fs.StringVar(&req.Host, "host", "", "Host")
-	fs.IntVar(&req.SSHPort, "ssh-port", 22, "SSH port")
-	fs.StringVar(&req.SSHUser, "user", "root", "SSH user")
-	fs.StringVar(&req.SSHPassword, "password", "", "SSH password")
-	fs.StringVar(&keyFile, "key-file", "", "SSH key file")
-	fs.StringVar(&req.SSHKeyPass, "key-pass", "", "SSH key passphrase")
-	fs.BoolVar(&req.SSHInsecure, "insecure", false, "Skip host key verification")
+	probeFlags(fs, &req, &keyFile)
 	if err := fs.Parse(args); err != nil {
 		return emitErr(opts, ExitUsage, err.Error())
 	}
 	if fs.NArg() > 0 {
-		return emitErr(opts, ExitUsage, "多余的位置参数: "+strings.Join(fs.Args(), " "))
+		return emitErr(opts, ExitUsage, "多余的参数: "+strings.Join(fs.Args(), " "))
 	}
-	if keyFile != "" {
-		b, err := os.ReadFile(keyFile)
-		if err != nil {
-			return emitErr(opts, ExitUsage, err.Error())
+	req.Host = strings.TrimSpace(req.Host)
+	if req.Local {
+		if req.Host == "" {
+			req.Host = deploy.LocalHost
 		}
-		req.SSHKey = string(b)
+	} else if req.Host == "" {
+		return emitErr(opts, ExitUsage, "请用 --host 指定要探查的远程主机，或用 --local 探查本机")
+	} else if code := useKeyFile(opts, keyFile, func(k string) { req.SSHKey = k }); code != ExitOK {
+		return code
 	}
 	info, err := svc.TestSSH(ctx, req)
 	if err != nil {
-		return emitErr(opts, ExitNetwork, err.Error())
+		// The probe could not run: that is no finding, so the command fails instead of reporting "nothing there".
+		code := ExitNetwork
+		if req.Local {
+			code = ExitGeneral
+		}
+		return emitErr(opts, codeForKeyOr(err, code), keyError(err, keyFile).Error())
 	}
-	return emitOK(opts, info, formatJSON(info))
+	return emitOK(opts, info, formatScan(info))
+}
+
+// formatScan renders a probe for a person: the machine, then what was found
+// there, the conflicts with the planned deploy last because they are what to act on.
+func formatScan(info map[string]any) string {
+	var b strings.Builder
+	osName, arch := orUnknown(info["os"]), orUnknown(info["arch"])
+	if info["local"] == true {
+		priv := "非 root"
+		if info["root"] == true {
+			priv = "root"
+		}
+		fmt.Fprintf(&b, "探查本机: %v (%s/%s, 用户 %v, %s, systemd=%s)\n", info["host"], osName, arch, info["user"], priv, systemdWord(info))
+	} else {
+		fmt.Fprintf(&b, "探查远程主机: %v@%v (%s/%s, systemd=%s)\n", info["user"], info["host"], osName, arch, systemdWord(info))
+	}
+	writeFindings(&b, info)
+	return b.String()
+}
+
+func orUnknown(v any) string {
+	if v == nil || v == "" {
+		return "未知"
+	}
+	return fmt.Sprint(v)
+}
+
+func systemdWord(info map[string]any) string {
+	if info["hasSystemd"] == true {
+		return "可用"
+	}
+	return "不可用"
+}
+
+// writeFindings appends what the probe found: the methods, the findings, the
+// warnings, then the conflicts with a deploy planned the same way.
+func writeFindings(b *strings.Builder, info map[string]any) {
+	scan, _ := info["scan"].(*deploy.ServerScan)
+	where := "目标机"
+	if info["local"] == true {
+		where = "本机"
+	}
+	switch {
+	case scan == nil && info["scanError"] != nil:
+		fmt.Fprintf(b, "已有 frps 探查失败: %v\n", info["scanError"])
+	case scan == nil:
+		fmt.Fprintf(b, "%s没有 systemd，未做探查；一键部署仅支持带 systemd 的 Linux。\n", where)
+	case scan != nil:
+		fmt.Fprintln(b, scan.Methods)
+		for _, line := range scan.Summary {
+			fmt.Fprintln(b, "  "+line)
+		}
+		for _, w := range scan.Warnings {
+			fmt.Fprintln(b, "  注意: "+w)
+		}
+		if len(scan.Conflicts) > 0 {
+			fmt.Fprintf(b, "与计划中的部署冲突 %d 项（直接部署会被中止）:\n", len(scan.Conflicts))
+			for _, c := range scan.Conflicts {
+				hard := ""
+				if c.Hard {
+					hard = " [必须先处理，--force 也无法覆盖]"
+				}
+				fmt.Fprintf(b, "  - %s%s\n", c.Message, hard)
+			}
+		}
+	}
+}
+
+func cmdServerTestSSH(ctx context.Context, svc *app.Service, opts GlobalOpts, args []string) int {
+	fs := newFlagSet("server test-ssh")
+	var req deploy.ServerRequest
+	var keyFile string
+	probeFlags(fs, &req, &keyFile)
+	if err := fs.Parse(args); err != nil {
+		return emitErr(opts, ExitUsage, err.Error())
+	}
+	if fs.NArg() > 0 {
+		return emitErr(opts, ExitUsage, "多余的参数: "+strings.Join(fs.Args(), " "))
+	}
+	req.Host = strings.TrimSpace(req.Host)
+	if req.Local {
+		// A connection test is about SSH; this machine is probed without one.
+		return emitErr(opts, ExitUsage, "test-ssh 连接的是远程主机；探查本机请用: frpdeck server scan --local")
+	}
+	if req.Host == "" {
+		return emitErr(opts, ExitUsage, "请用 --host 指定要测试的远程主机")
+	}
+	if code := useKeyFile(opts, keyFile, func(k string) { req.SSHKey = k }); code != ExitOK {
+		return code
+	}
+	info, err := svc.TestSSH(ctx, req)
+	if err != nil {
+		return emitErr(opts, codeForKeyOr(err, ExitNetwork), keyError(err, keyFile).Error())
+	}
+	return emitOK(opts, info, formatTestSSH(info))
+}
+
+// formatTestSSH renders a connection test for a person.
+func formatTestSSH(info map[string]any) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "SSH 连接成功: %v@%v (%s/%s, systemd=%s)\n", info["user"], info["host"], orUnknown(info["os"]), orUnknown(info["arch"]), systemdWord(info))
+	writeFindings(&b, info)
+	return b.String()
 }
 
 func cmdServerLogin(ctx context.Context, svc *app.Service, opts GlobalOpts, args []string) int {
 	fs := newFlagSet("server login")
 	var req app.NodeLoginRequest
 	var keyFile string
+	var local bool
 	fs.StringVar(&req.Name, "name", "", "Node name")
 	fs.StringVar(&req.Host, "host", "", "Server host")
 	fs.IntVar(&req.BindPort, "bind-port", 0, "Bind port (auto-detected if 0)")
@@ -588,32 +766,44 @@ func cmdServerLogin(ctx context.Context, svc *app.Service, opts GlobalOpts, args
 	fs.StringVar(&req.SSHUser, "ssh-user", "", "Optional SSH user")
 	fs.IntVar(&req.SSHPort, "ssh-port", 22, "Optional SSH port")
 	fs.StringVar(&req.SSHPassword, "ssh-password", "", "Optional SSH password")
-	fs.StringVar(&keyFile, "ssh-key-file", "", "Optional SSH key file")
+	keyFileFlags(fs, &keyFile)
+	keyPassFlags(fs, &req.SSHKeyPass)
 	fs.BoolVar(&req.SkipVerify, "skip-verify", false, "Skip dashboard login verification")
+	fs.BoolVar(&local, "local", false, "The frps runs on this machine: manage it without SSH (--host then defaults to 127.0.0.1)")
+	fs.StringVar(&req.SudoPassword, "sudo-password", "", "Sudo password, for operations on the machine's frps service")
 	if err := fs.Parse(args); err != nil {
 		return emitErr(opts, ExitUsage, err.Error())
 	}
 	if fs.NArg() > 0 {
 		return emitErr(opts, ExitUsage, "多余的位置参数: "+strings.Join(fs.Args(), " "))
 	}
-	if keyFile != "" {
-		b, err := os.ReadFile(keyFile)
-		if err != nil {
-			return emitErr(opts, ExitUsage, err.Error())
-		}
-		req.SSHKey = string(b)
+	if code := useKeyFile(opts, keyFile, func(k string) { req.SSHKey = k }); code != ExitOK {
+		return code
+	}
+	if local {
+		req.Local = &local
+	}
+	req.Host = strings.TrimSpace(req.Host)
+	if req.Host == "" && !local {
+		return emitErr(opts, ExitUsage, "请用 --host 指定 frps 所在主机，或用 --local 纳管本机上的 frps")
 	}
 	view, info, err := svc.LoginAndAddNode(ctx, req)
 	if err != nil {
-		return emitErr(opts, codeForLoginErr(err), err.Error())
+		return emitErr(opts, codeForLoginErr(err), keyError(err, keyFile).Error())
 	}
 	return emitOK(opts, map[string]any{"node": view, "serverInfo": info},
 		fmt.Sprintf("登录成功，节点已纳管: %s (%s:%d)\n", view.ID, view.Host, view.BindPort))
 }
 
+// codeForLoginErr: a failed dashboard login is an authentication error, the
+// node being there already a conflict, and a private key that cannot be used
+// a usage error.
 func codeForLoginErr(err error) int {
-	if errors.Is(err, app.ErrConflict) {
+	switch {
+	case errors.Is(err, app.ErrConflict):
 		return ExitConflict
+	case errors.Is(err, sshx.ErrKeyUnusable):
+		return ExitUsage
 	}
 	return ExitAuth
 }
@@ -622,7 +812,7 @@ func cmdServerUpdate(svc *app.Service, opts GlobalOpts, args []string) int {
 	fs := newFlagSet("server update")
 	var req app.NodeUpdateRequest
 	var keyFile string
-	var dashTLS, tlsOnly, sshInsecure bool
+	var dashTLS, tlsOnly, sshInsecure, local bool
 	fs.StringVar(&req.Name, "name", "", "Node name")
 	fs.StringVar(&req.Host, "host", "", "Server host")
 	fs.IntVar(&req.BindPort, "bind-port", 0, "Bind port")
@@ -635,16 +825,18 @@ func cmdServerUpdate(svc *app.Service, opts GlobalOpts, args []string) int {
 	fs.StringVar(&req.SSHUser, "ssh-user", "", "SSH user")
 	fs.IntVar(&req.SSHPort, "ssh-port", 0, "SSH port")
 	fs.StringVar(&req.SSHPassword, "ssh-password", "", "SSH password")
-	fs.StringVar(&keyFile, "ssh-key-file", "", "SSH key file")
-	fs.StringVar(&req.SSHKeyPass, "ssh-key-pass", "", "SSH key passphrase")
+	keyFileFlags(fs, &keyFile)
+	keyPassFlags(fs, &req.SSHKeyPass)
 	fs.StringVar(&req.SudoPassword, "sudo-password", "", "Sudo password")
 	fs.BoolVar(&sshInsecure, "insecure", false, "Skip SSH host key check")
-	fs.StringVar(&req.InstallDir, "install-dir", "", "Remote install dir")
-	fs.StringVar(&req.ServiceName, "service-name", "", "Remote systemd service name")
+	fs.StringVar(&req.InstallDir, "install-dir", "", "Install dir")
+	fs.StringVar(&req.ServiceName, "service-name", "", "systemd service name")
+	fs.BoolVar(&local, "local", false, "The frps runs on this machine: service and config operations are done locally, not over SSH (--local=false switches back)")
 	pos, err := parseFlagsMixed(fs, args)
 	if err != nil || len(pos) != 1 {
 		return emitErr(opts, ExitUsage, "用法: frpdeck server update <id-or-name> [--name ...] [--token ...] [--ssh-user ...]")
 	}
+	keyPassGiven := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "tls":
@@ -653,18 +845,24 @@ func cmdServerUpdate(svc *app.Service, opts GlobalOpts, args []string) int {
 			req.TLSOnly = &tlsOnly
 		case "insecure":
 			req.SSHInsecure = &sshInsecure
+		case "local":
+			req.Local = &local
+		case "key-pass", "ssh-key-pass":
+			keyPassGiven = true
 		}
 	})
-	if keyFile != "" {
-		b, err := os.ReadFile(keyFile)
-		if err != nil {
-			return emitErr(opts, ExitUsage, err.Error())
-		}
-		req.SSHKey = string(b)
+	if code := useKeyFile(opts, keyFile, func(k string) { req.SSHKey = k }); code != ExitOK {
+		return code
+	}
+	// A passphrase from the environment belongs to a key given on this line.
+	// Without one it would replace the passphrase of the stored key, which it
+	// was not meant for, so the stored one stays.
+	if !keyPassGiven && keyFile == "" {
+		req.SSHKeyPass = ""
 	}
 	view, err := svc.UpdateNode(pos[0], req)
 	if err != nil {
-		return emitErr(opts, codeForErr(err), err.Error())
+		return emitErr(opts, codeForErr(err), keyError(err, keyFile).Error())
 	}
 	return emitOK(opts, view, fmt.Sprintf("节点已更新: %s (%s)\n", view.ID, view.Name))
 }
@@ -1016,23 +1214,23 @@ func parseFlagsMixed(fs *flag.FlagSet, args []string) ([]string, error) {
 
 func emitOK(opts GlobalOpts, data any, human string) int {
 	if opts.JSON || human == "" {
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(Envelope{OK: true, Data: data})
 		return ExitOK
 	}
-	fmt.Print(human)
+	fmt.Fprint(stdout, human)
 	return ExitOK
 }
 
 func emitErr(opts GlobalOpts, code int, msg string) int {
 	if opts.JSON {
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(Envelope{OK: false, Error: msg, Code: code})
 		return code
 	}
-	fmt.Fprintf(os.Stderr, "error: %s\n", msg)
+	fmt.Fprintf(stderr, "error: %s\n", msg)
 	return code
 }
 
@@ -1042,11 +1240,32 @@ func codeForErr(err error) int {
 		return ExitNotFound
 	case errors.Is(err, app.ErrAuth):
 		return ExitAuth
-	case errors.Is(err, app.ErrConflict):
+	case errors.Is(err, app.ErrConflict), errors.Is(err, deploy.ErrServerExists):
 		return ExitConflict
 	default:
-		return ExitGeneral
+		return codeForKeyOr(err, ExitGeneral)
 	}
+}
+
+// codeForKeyOr is the exit code for an operation that may have failed on its
+// private key: 2 or 3 for one that cannot be used, otherwise other.
+func codeForKeyOr(err error, other int) int {
+	if sshx.IsKeyError(err) {
+		return codeForKey(err)
+	}
+	return other
+}
+
+// emitErrWith prints an error and attaches its structured details in JSON mode.
+func emitErrWith(opts GlobalOpts, code int, err error, details any) int {
+	if opts.JSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(Envelope{OK: false, Error: err.Error(), Code: code, Details: details})
+		return code
+	}
+	fmt.Fprintf(stderr, "error: %s\n", err.Error())
+	return code
 }
 
 func formatJSON(v any) string {
@@ -1055,7 +1274,7 @@ func formatJSON(v any) string {
 }
 
 func printRootHelp() {
-	fmt.Print(`frpdeck - 一站式 FRP 部署器 + 服务端管理器 + 内置/本地客户端 (Linux)
+	fmt.Fprint(stdout, `frpdeck - 一站式 FRP 部署器 + 服务端管理器 + 内置/本地客户端 (Linux)
 
 用法:
   frpdeck [--json] [--home <dir>] <command> [args...]
@@ -1071,19 +1290,21 @@ func printRootHelp() {
   auth                   管理本地管理员密码与 API Token
   settings               读取/修改默认 frp 版本与镜像源
 
-  server deploy          通过 SSH 一键部署 frps 并自动纳管，返回完整连接信息
-  server test-ssh        测试目标机 SSH 连通性与系统架构
-  server login           使用 Dashboard 账号密码登录并纳管已有 frps
+  server deploy          一键部署 frps 并自动纳管，部署前先只读探查已有的 frps：远程主机走 SSH，加 --local 部署到本机
+  server scan            只读探查是否已有 frps，不部署：--local 探查本机，--host <ip> 探查远程主机 (SSH)
+  server test-ssh        测试目标机 SSH 连通性，并只读探查目标机是否已有 frps
+  server key-info <key>  查看私钥文件（.pem / OpenSSH / PKCS#8）能否使用，以及类型、指纹、公钥
+  server login           使用 Dashboard 账号密码登录并纳管已有 frps（本机的加 --local）
   server list            列出所有纳管服务端节点
   server get <id>        查看单个服务端节点详情
-  server update <id>     更新节点名称、连接参数、Token 或 SSH 凭证
+  server update <id>     更新节点名称、连接参数、Token、SSH 凭证或 --local（本机/远程）
   server status <id>     实时查询服务端信息、在线客户端与隧道列表
   server credentials <id> 查看服务端 Token 与 Dashboard 账密
   server clear-offline <id> 清理离线隧道
-  server service <id> <start|stop|restart|status|uninstall> [--remove-record]  SSH 运维远端 frps
-  server logs <id>       通过 SSH 拉取远端 frps 日志
-  server config-get <id> 通过 SSH 读取远端 frps.toml
-  server config-set <id> --file <path|->  校验并更新远端 frps.toml（自动同步本地记录）
+  server service <id> <start|stop|restart|status|uninstall> [--remove-record]  运维节点的 frps（远程走 SSH，本机直接执行）
+  server logs <id>       拉取节点的 frps 日志（远程走 SSH，本机直接读取）
+  server config-get <id> 读取节点的 frps.toml
+  server config-set <id> --file <path|->  校验并更新节点的 frps.toml（自动同步本地记录）
   server probe <id>      TCP 拨测服务端端口连通性
   server delete <id>     从本地移除节点记录
 
@@ -1105,7 +1326,16 @@ func printRootHelp() {
   client deploy-local <id>   一键将客户端部署为本机 Linux systemd 常驻服务
   client local <id> <status|start|stop|restart|sync|uninstall> 操控本机 systemd 客户端
 
+SSH 登录 (deploy / scan / test-ssh / login / update 通用):
+  --key-file, --ssh-key-file <path>  私钥文件：云厂商的 .pem (PKCS#1)、OpenSSH、PKCS#8；RSA / ECDSA / Ed25519
+  --key-pass, --ssh-key-pass <口令>  加密私钥的口令，也可用环境变量 FRPDECK_SSH_KEY_PASS
+  --password <密码>                  SSH 密码；与私钥同时给出时先试私钥，被拒再试密码
+  都不给时用本机 ssh-agent 和 ~/.ssh 下的默认密钥 (id_ed25519 / id_ecdsa / id_rsa)
+
 退出码: 0=成功, 1=一般错误, 2=参数错误, 3=认证错误, 4=网络/SSH错误, 5=资源不存在, 6=资源冲突
+        server deploy 遇到已有 frps 或端口被占用时退出 6（--json 时 details.scan 为探查结果；--force 可覆盖）
+        server deploy 与 server scan 的探查结果在 --json 的 data.scan 中（conflicts / summary / methods / warnings）
+        私钥文件无法使用（选错文件、格式不支持、已损坏）退出 2；私钥已加密而口令缺失或错误退出 3
 `)
 }
 
@@ -1125,7 +1355,7 @@ func commandSchema() map[string]any {
 	return map[string]any{
 		"name":        "frpdeck",
 		"version":     Version,
-		"description": "FRP server SSH deployer, dashboard/SSH server manager, built-in frpc runner, and Linux systemd local client deployer.",
+		"description": "FRP server deployer and manager (remote hosts over SSH, or the machine frpdeck runs on with --local), built-in frpc runner, and Linux systemd local client deployer.",
 		"globalFlags": []flagSpec{
 			fspec("--json", "bool", false, "Emit structured JSON envelope {ok, data, error, code}"),
 			fspec("--home", "string", false, "State directory override (default ~/.frpdeck or $FRPDECK_HOME)"),
@@ -1133,6 +1363,11 @@ func commandSchema() map[string]any {
 		"exitCodes": map[string]int{
 			"ok": 0, "generalError": 1, "usageError": 2, "authError": 3, "networkError": 4, "notFound": 5, "conflict": 6,
 		},
+		"exitCodeNotes": []string{
+			"server deploy exits 6 when the target already runs an frps or a port is taken (details.scan then holds the probe; --force overrides what it can).",
+			"A private key that cannot be used (wrong file, unsupported format, damaged) exits 2; an encrypted key whose passphrase is missing or wrong exits 3. Neither reaches the network.",
+		},
+		"sshAuth": "SSH login by private key file (--key-file: a cloud vendor's .pem in PKCS#1, OpenSSH, or PKCS#8; RSA / ECDSA / Ed25519; plain or encrypted, the passphrase in --key-pass or $FRPDECK_SSH_KEY_PASS), by password, or, when neither is given, by the local ssh-agent and the default keys in ~/.ssh. With a key and a password both, the key is tried first. Use `server key-info` to check a key file and get the public key line for the target's authorized_keys.",
 		"commands": []map[string]any{
 			{"command": "version", "summary": "Print frpdeck version and OS target."},
 			{"command": "schema", "summary": "Emit this machine-readable command schema for AI agents."},
@@ -1168,29 +1403,62 @@ func commandSchema() map[string]any {
 				},
 			},
 			{
+				"command": "server scan",
+				"summary": "Read-only probe for an existing frps, without deploying, on either kind of target: this machine (--local, no SSH) or a remote host over SSH (--host). Looks at processes, listening ports, systemd units (system and user), containers, packages, files, other autostart entries and the dashboard HTTP fingerprint. data.scan holds the findings, human-readable summary lines, the methods that ran, and conflicts with a deploy planned by the other flags. Conflicts do not fail the command: read data.scan.conflicts.",
+				"flags": []flagSpec{
+					fspec("--local", "bool", false, "Probe the machine frpdeck itself runs on (no SSH); --host then only names the address a deploy would use"),
+					fspec("--host", "string", false, "Remote host IP or domain to probe over SSH (required unless --local)"),
+					fspec("--user", "string", false, "SSH username (default root)"),
+					fspec("--ssh-port", "int", false, "SSH port (default 22)"),
+					fspec("--password", "string", false, "SSH password (tried after the private key when both are given)"),
+					fspec("--key-file", "string", false, "Path to an SSH private key file: a cloud vendor's .pem (PKCS#1), an OpenSSH key or PKCS#8; RSA, ECDSA or Ed25519; plain or encrypted. --ssh-key-file is the same flag"),
+					fspec("--key-pass", "string", false, "Passphrase of an encrypted private key (default $FRPDECK_SSH_KEY_PASS); a key that is not encrypted ignores it. --ssh-key-pass is the same flag"),
+					fspec("--sudo-password", "string", false, "Sudo password, for a full (root) probe (remote: defaults to SSH password; local: needed unless frpdeck runs as root or has passwordless sudo)"),
+					fspec("--insecure", "bool", false, "Skip SSH host key verification (remote only)"),
+					fspec("--bind-port", "int", false, "Planned frps bindPort (default 7000)"),
+					fspec("--dashboard-port", "int", false, "Planned Dashboard port (default 7500)"),
+					fspec("--install-dir", "string", false, "Planned install dir (default /opt/frpdeck-frps)"),
+					fspec("--service-name", "string", false, "Planned systemd service name (default frps)"),
+				},
+			},
+			{
 				"command": "server test-ssh",
-				"summary": "Test SSH connectivity, remote OS/arch, user and systemd availability.",
+				"summary": "Test SSH connectivity, remote OS/arch, user and systemd availability, and probe (read-only) whether the target already runs frps: processes, listening ports, systemd units, containers, packages, files, other autostart entries and the dashboard HTTP fingerprint. data.scan holds the findings, human-readable summary lines and conflicts with a planned deploy.",
 				"flags": []flagSpec{
 					fspec("--host", "string", true, "Target host IP or domain"),
 					fspec("--user", "string", false, "SSH username (default root)"),
 					fspec("--ssh-port", "int", false, "SSH port (default 22)"),
-					fspec("--password", "string", false, "SSH password"),
-					fspec("--key-file", "string", false, "Path to SSH private key file"),
-					fspec("--key-pass", "string", false, "SSH key passphrase"),
+					fspec("--password", "string", false, "SSH password (tried after the private key when both are given)"),
+					fspec("--key-file", "string", false, "Path to an SSH private key file: a cloud vendor's .pem (PKCS#1), an OpenSSH key or PKCS#8; RSA, ECDSA or Ed25519; plain or encrypted. --ssh-key-file is the same flag"),
+					fspec("--key-pass", "string", false, "Passphrase of an encrypted private key (default $FRPDECK_SSH_KEY_PASS); a key that is not encrypted ignores it. --ssh-key-pass is the same flag"),
+					fspec("--sudo-password", "string", false, "Sudo password, for a full (root) probe (remote: defaults to SSH password; local: needed unless frpdeck runs as root or has passwordless sudo)"),
 					fspec("--insecure", "bool", false, "Skip SSH host key verification"),
+					fspec("--bind-port", "int", false, "Planned frps bindPort (default 7000)"),
+					fspec("--dashboard-port", "int", false, "Planned Dashboard port (default 7500)"),
+					fspec("--install-dir", "string", false, "Planned install dir on the target (default /opt/frpdeck-frps)"),
+					fspec("--service-name", "string", false, "Planned systemd service name on the target (default frps)"),
+				},
+			},
+			{
+				"command": "server key-info <key-file>",
+				"summary": "Say what a private key file is and whether it can be used to log in over SSH: format, key type, SHA256 fingerprint, and the public key line to put into the target's authorized_keys. Reads the key locally and connects nowhere. Exits 2 when the file is not a usable private key, 3 when it is encrypted and the passphrase is missing or wrong; details.info then holds what is known about it.",
+				"flags": []flagSpec{
+					fspec("--key-file", "string", false, "Path to the private key, or '-' for stdin; the same as the argument"),
+					fspec("--key-pass", "string", false, "Passphrase of an encrypted private key (default $FRPDECK_SSH_KEY_PASS); a key that is not encrypted ignores it. --ssh-key-pass is the same flag"),
 				},
 			},
 			{
 				"command": "server deploy",
-				"summary": "Deploy frps to a remote Linux host via SSH, configure systemd, verify health, auto-register node, and return credentials.",
+				"summary": "Deploy frps and auto-register the node, on either kind of target: a remote Linux host over SSH, or with --local the machine frpdeck itself runs on (root or sudo required, no SSH). Before touching the target it runs the same read-only probe for an existing frps (processes, listening ports, systemd units, containers, packages, files, other autostart entries, dashboard HTTP fingerprint). If something is in the way the deploy stops with exit 6 and details.scan. A frpdeck-deployed service with the same name and install dir is updated in place.",
 				"flags": []flagSpec{
-					fspec("--host", "string", true, "Target server IP or domain"),
+					fspec("--local", "bool", false, "Deploy on the machine frpdeck itself runs on instead of over SSH; needs root, passwordless sudo or --sudo-password"),
+					fspec("--host", "string", false, "Target server IP or domain (required unless --local; with --local the address clients and the dashboard link use, default 127.0.0.1)"),
 					fspec("--user", "string", false, "SSH user (default root)"),
 					fspec("--ssh-port", "int", false, "SSH port (default 22)"),
-					fspec("--password", "string", false, "SSH password"),
-					fspec("--key-file", "string", false, "Path to SSH private key"),
-					fspec("--key", "string", false, "Inline SSH private key"),
-					fspec("--key-pass", "string", false, "SSH key passphrase"),
+					fspec("--password", "string", false, "SSH password (tried after the private key when both are given)"),
+					fspec("--key-file", "string", false, "Path to an SSH private key file: a cloud vendor's .pem (PKCS#1), an OpenSSH key or PKCS#8; RSA, ECDSA or Ed25519; plain or encrypted. --ssh-key-file is the same flag"),
+					fspec("--key", "string", false, "Private key content instead of a file (same formats as --key-file)"),
+					fspec("--key-pass", "string", false, "Passphrase of an encrypted private key (default $FRPDECK_SSH_KEY_PASS); a key that is not encrypted ignores it. --ssh-key-pass is the same flag"),
 					fspec("--sudo-password", "string", false, "Sudo password (defaults to SSH password)"),
 					fspec("--insecure", "bool", false, "Skip SSH host key check"),
 					fspec("--save-ssh", "bool", false, "Persist encrypted SSH credentials (default true)"),
@@ -1207,16 +1475,19 @@ func commandSchema() map[string]any {
 					fspec("--tls-only", "bool", false, "Force TLS-only client connections"),
 					fspec("--frp-version", "string", false, "frp version (default latest)"),
 					fspec("--mirror", "string", false, "GitHub download mirror prefix"),
-					fspec("--install-dir", "string", false, "Remote install directory (default /opt/frpdeck-frps)"),
-					fspec("--service-name", "string", false, "Remote systemd service name (default frps)"),
+					fspec("--install-dir", "string", false, "Install dir on the target (remote host, or this machine with --local) (default /opt/frpdeck-frps)"),
+					fspec("--service-name", "string", false, "systemd service name on the target (default frps)"),
 					fspec("--open-firewall", "bool", false, "Attempt to open ufw/firewalld ports (default true)"),
+					fspec("--force", "bool", false, "Deploy although frps exists on the target. The old frps that collides with this deploy is stopped and disabled (it does not start again after a reboot), and its token is not kept: its clients need the new one unless --token gives the old one. Replaced files are backed up to <install-dir>/backup-<time>/. Ports held by other programs are never overridden"),
 				},
 			},
 			{
 				"command": "server login",
 				"summary": "Authenticate to an existing frps dashboard with username/password and register it as a managed node.",
 				"flags": []flagSpec{
-					fspec("--host", "string", true, "Server host"),
+					fspec("--host", "string", false, "Server host (required unless --local)"),
+					fspec("--local", "bool", false, "The frps runs on this machine: manage it without SSH (host defaults to 127.0.0.1)"),
+					fspec("--sudo-password", "string", false, "Sudo password, for operations on the machine's frps service"),
 					fspec("--dashboard-port", "int", false, "Dashboard port (default 7500)"),
 					fspec("--user", "string", true, "Dashboard username"),
 					fspec("--password", "string", true, "Dashboard password"),
@@ -1226,8 +1497,9 @@ func commandSchema() map[string]any {
 					fspec("--name", "string", false, "Node display name"),
 					fspec("--ssh-user", "string", false, "Optional SSH user for remote ops"),
 					fspec("--ssh-port", "int", false, "Optional SSH port (default 22)"),
-					fspec("--ssh-password", "string", false, "Optional SSH password"),
-					fspec("--ssh-key-file", "string", false, "Optional SSH private key path"),
+					fspec("--ssh-password", "string", false, "Optional SSH password for remote ops"),
+					fspec("--ssh-key-file", "string", false, "Optional SSH private key file for remote ops: a cloud vendor's .pem (PKCS#1), OpenSSH or PKCS#8, plain or encrypted. --key-file is the same flag"),
+					fspec("--key-pass", "string", false, "Passphrase of an encrypted private key (default $FRPDECK_SSH_KEY_PASS); a key that is not encrypted ignores it. --ssh-key-pass is the same flag"),
 					fspec("--skip-verify", "bool", false, "Skip live Dashboard verification"),
 				},
 			},
@@ -1235,7 +1507,7 @@ func commandSchema() map[string]any {
 			{"command": "server get <id-or-name>", "summary": "Inspect a single managed server node record."},
 			{
 				"command": "server update <id-or-name>",
-				"summary": "Update stored node metadata, Dashboard/Token credentials, or SSH settings.",
+				"summary": "Update stored node metadata, Dashboard/Token credentials, SSH settings (password, private key, its passphrase), or whether the frps is on this machine (--local / --local=false). A private key is checked before it is stored: exit 2 when it cannot be used, 3 when its passphrase is missing or wrong.",
 				"flags": []flagSpec{
 					fspec("--name", "string", false, "New display name"),
 					fspec("--host", "string", false, "New host"),
@@ -1249,12 +1521,13 @@ func commandSchema() map[string]any {
 					fspec("--ssh-user", "string", false, "SSH user"),
 					fspec("--ssh-port", "int", false, "SSH port"),
 					fspec("--ssh-password", "string", false, "SSH password"),
-					fspec("--ssh-key-file", "string", false, "SSH private key path"),
-					fspec("--ssh-key-pass", "string", false, "SSH key passphrase"),
+					fspec("--ssh-key-file", "string", false, "Optional SSH private key file for remote ops: a cloud vendor's .pem (PKCS#1), OpenSSH or PKCS#8, plain or encrypted. --key-file is the same flag"),
+					fspec("--key-pass", "string", false, "New passphrase of the node's private key: it must open the new key, or the stored key when only the passphrase changes. A passphrase from $FRPDECK_SSH_KEY_PASS applies only together with a new key. --ssh-key-pass is the same flag"),
 					fspec("--sudo-password", "string", false, "Sudo password"),
 					fspec("--insecure", "bool", false, "Skip SSH host key check"),
-					fspec("--install-dir", "string", false, "Remote install directory"),
-					fspec("--service-name", "string", false, "Remote service name"),
+					fspec("--local", "bool", false, "The frps runs on this machine: service and config operations run locally, not over SSH (--local=false switches back)"),
+					fspec("--install-dir", "string", false, "Install dir on the target (default /opt/frpdeck-frps)"),
+					fspec("--service-name", "string", false, "systemd service name on the target (default frps)"),
 				},
 			},
 			{"command": "server status <id-or-name>", "summary": "Query live frps serverInfo, online clients, proxies and occupied remote ports via Dashboard API."},
@@ -1262,25 +1535,25 @@ func commandSchema() map[string]any {
 			{"command": "server clear-offline <id-or-name>", "summary": "Delete offline proxy entries from the frps Dashboard."},
 			{
 				"command": "server service <id-or-name> <start|stop|restart|status|uninstall>",
-				"summary": "Operate remote frps systemd unit via SSH.",
+				"summary": "Operate a node's frps systemd unit: over SSH for a remote node, directly on this machine for a local one.",
 				"flags":   []flagSpec{fspec("--remove-record", "bool", false, "Remove local node record after uninstall")},
 			},
 			{
 				"command": "server logs <id-or-name>",
-				"summary": "Tail remote frps logs via SSH.",
+				"summary": "Tail a node's frps log: over SSH for a remote node, directly on this machine for a local one.",
 				"flags":   []flagSpec{fspec("--lines", "int", false, "Number of lines (default 100)")},
 			},
-			{"command": "server config-get <id-or-name>", "summary": "Read remote frps.toml via SSH."},
+			{"command": "server config-get <id-or-name>", "summary": "Read a node's frps.toml: over SSH for a remote node, directly on this machine for a local one."},
 			{
 				"command": "server config-set <id-or-name>",
-				"summary": "Verify with `frps verify`, upload new frps.toml via SSH, optionally restart, and sync local node metadata.",
+				"summary": "Verify with `frps verify`, write the new frps.toml to the node (over SSH for a remote node, directly on this machine for a local one), optionally restart, and sync local node metadata.",
 				"flags": []flagSpec{
 					fspec("--file", "string", true, "Local frps.toml path or '-' for stdin"),
 					fspec("--restart", "bool", false, "Restart frps after saving (default true)"),
 				},
 			},
 			{"command": "server probe <id-or-name>", "summary": "TCP reachability probe for bindPort and dashboardPort."},
-			{"command": "server delete <id-or-name>", "summary": "Remove a node record from local storage (does not uninstall remote frps)."},
+			{"command": "server delete <id-or-name>", "summary": "Remove a node record from local storage (does not uninstall the frps on the machine)."},
 			{"command": "client list", "summary": "List all client profiles with built-in process and local systemd statuses."},
 			{
 				"command": "client create",

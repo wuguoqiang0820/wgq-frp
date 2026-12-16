@@ -17,6 +17,7 @@ import (
 
 	"frpdeck/internal/app"
 	"frpdeck/internal/deploy"
+	"frpdeck/internal/sshx"
 	"frpdeck/internal/store"
 )
 
@@ -41,6 +42,9 @@ type deployJob struct {
 	Logs   []string             `json:"logs"`
 	Result *deploy.ServerResult `json:"result,omitempty"`
 	Error  string               `json:"error,omitempty"`
+	// Details carries the structured payload of a failure, e.g. the pre-deploy
+	// probe behind a conflict, so the UI can show it without re-running anything.
+	Details any `json:"details,omitempty"`
 
 	createdAt  time.Time
 	finishedAt time.Time
@@ -81,12 +85,15 @@ func (j *deployJob) finish(res *deploy.ServerResult, err error) {
 		j.Status = "success"
 		j.Result = res
 	}
+	if err != nil {
+		j.Details = errorDetails(err)
+	}
 	j.finishedAt = time.Now()
 	close(j.done)
 	j.mu.Unlock()
 }
 
-func (j *deployJob) snapshot() (status string, logs []string, res *deploy.ServerResult, errStr string) {
+func (j *deployJob) snapshot() (status string, logs []string, res *deploy.ServerResult, errStr string, details any) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	cp := make([]string, len(j.Logs))
@@ -100,7 +107,7 @@ func (j *deployJob) snapshot() (status string, logs []string, res *deploy.Server
 		}
 		resCopy = &r
 	}
-	return j.Status, cp, resCopy, j.Error
+	return j.Status, cp, resCopy, j.Error, j.Details
 }
 
 func (s *Server) pruneJobsLocked(now time.Time) {
@@ -171,6 +178,7 @@ func (s *Server) routes() {
 
 	// SSH deploy & jobs
 	s.mux.HandleFunc("POST /api/v1/deploy/test-ssh", a(s.handleTestSSH))
+	s.mux.HandleFunc("POST /api/v1/ssh/key-info", a(s.handleKeyInfo))
 	s.mux.HandleFunc("POST /api/v1/deploy/server", a(s.handleDeployServer))
 	s.mux.HandleFunc("GET /api/v1/deploy/jobs/{id}", a(s.handleGetJob))
 	s.mux.HandleFunc("GET /api/v1/deploy/jobs/{id}/stream", a(s.handleStreamJob))
@@ -218,6 +226,10 @@ func (s *Server) routes() {
 				writeError(w, http.StatusNotFound, "api endpoint not found")
 				return
 			}
+			// The page, script and style are embedded in the binary: after an
+			// upgrade the browser asks for them again instead of keeping the
+			// old ones it guessed it could cache.
+			w.Header().Set("Cache-Control", "no-cache")
 			fileServer.ServeHTTP(w, r)
 		})
 	}
@@ -444,7 +456,31 @@ func (s *Server) handleTestSSH(w http.ResponseWriter, r *http.Request) {
 	}
 	info, err := s.App.TestSSH(r.Context(), req)
 	if err != nil {
+		if sshx.IsKeyError(err) {
+			writeKeyErr(w, err, sshx.KeyInfo{})
+			return
+		}
 		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeOK(w, info)
+}
+
+// handleKeyInfo says what a private key is, for a form that takes one: the
+// type and fingerprint of a key that can be used, and what is wrong with any
+// other. The key is only looked at; nothing is stored and nothing is dialed.
+func (s *Server) handleKeyInfo(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Key        string `json:"key"`
+		Passphrase string `json:"passphrase"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	info, err := sshx.InspectKey(req.Key, req.Passphrase)
+	if err != nil {
+		writeKeyErr(w, err, info)
 		return
 	}
 	writeOK(w, info)
@@ -469,7 +505,7 @@ func (s *Server) handleDeployServer(w http.ResponseWriter, r *http.Request) {
 	if !payload.Async {
 		res, err := deploy.DeployServer(r.Context(), s.App.Store, payload.ServerRequest, nil)
 		if err != nil {
-			writeError(w, http.StatusBadGateway, err.Error())
+			writeDeployErr(w, err)
 			return
 		}
 		writeOK(w, res)
@@ -502,13 +538,14 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "部署任务不存在或已过期")
 		return
 	}
-	status, logs, res, errStr := job.snapshot()
+	status, logs, res, errStr, details := job.snapshot()
 	writeOK(w, map[string]any{
-		"id":     job.ID,
-		"status": status,
-		"logs":   logs,
-		"result": res,
-		"error":  errStr,
+		"id":      job.ID,
+		"status":  status,
+		"logs":    logs,
+		"result":  res,
+		"error":   errStr,
+		"details": details,
 	})
 }
 
@@ -565,8 +602,8 @@ func (s *Server) handleStreamJob(w http.ResponseWriter, r *http.Request) {
 				case line := <-ch:
 					sendEvent("log", map[string]string{"line": line})
 				default:
-					status, _, res, errStr := job.snapshot()
-					sendEvent("done", map[string]any{"status": status, "result": res, "error": errStr})
+					status, _, res, errStr, details := job.snapshot()
+					sendEvent("done", map[string]any{"status": status, "result": res, "error": errStr, "details": details})
 					return
 				}
 			}
@@ -989,6 +1026,48 @@ func writeError(w http.ResponseWriter, code int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": msg})
 }
 
+// errorDetails returns the structured payload of a deploy error, or nil.
+func errorDetails(err error) any {
+	var se *deploy.ServerExistsError
+	if errors.As(err, &se) {
+		return map[string]any{"scan": se.Scan}
+	}
+	return nil
+}
+
+// writeDeployErr answers a failed deploy: 409 with details.scan when the target
+// already runs an frps (nothing was changed there), 502 otherwise.
+func writeDeployErr(w http.ResponseWriter, err error) {
+	if details := errorDetails(err); details != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error(), "code": "server_exists", "details": details})
+		return
+	}
+	if sshx.IsKeyError(err) {
+		writeKeyErr(w, err, sshx.KeyInfo{})
+		return
+	}
+	writeError(w, http.StatusBadGateway, err.Error())
+}
+
+// writeKeyErr answers a private key that cannot be used as it was given: 400,
+// because the request carries it, with a code for each reason (key_unusable,
+// key_passphrase_required, key_passphrase_wrong) and what is known about the
+// key in details.info. The key itself is never in the answer.
+func writeKeyErr(w http.ResponseWriter, err error, info sshx.KeyInfo) {
+	code := "key_unusable"
+	switch {
+	case errors.Is(err, sshx.ErrKeyPassphraseRequired):
+		code = "key_passphrase_required"
+	case errors.Is(err, sshx.ErrKeyPassphraseWrong):
+		code = "key_passphrase_wrong"
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error(), "code": code, "details": map[string]any{"info": info}})
+}
+
 func writeAppErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, app.ErrNotFound):
@@ -997,6 +1076,8 @@ func writeAppErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, app.ErrAuth):
 		writeError(w, http.StatusUnauthorized, err.Error())
+	case sshx.IsKeyError(err):
+		writeKeyErr(w, err, sshx.KeyInfo{})
 	default:
 		writeError(w, http.StatusBadRequest, err.Error())
 	}

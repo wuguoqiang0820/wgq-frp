@@ -173,28 +173,35 @@ func (s *Service) ValidateAPIToken(tok string) bool {
 
 // NodeView is safe to return to the UI / CLI (no SSH secrets leaked by default).
 type NodeView struct {
-	ID             string    `json:"id"`
-	Name           string    `json:"name"`
-	Host           string    `json:"host"`
-	SSHPort        int       `json:"sshPort"`
-	SSHUser        string    `json:"sshUser"`
-	HasSSH         bool      `json:"hasSsh"`
-	BindPort       int       `json:"bindPort"`
-	DashboardURL   string    `json:"dashboardUrl"`
-	DashboardPort  int       `json:"dashboardPort"`
-	DashboardUser  string    `json:"dashboardUser"`
-	DashboardTLS   bool      `json:"dashboardTls,omitempty"`
-	TLSOnly        bool      `json:"tlsOnly,omitempty"`
-	VhostHTTPPort  int       `json:"vhostHttpPort,omitempty"`
-	VhostHTTPSPort int       `json:"vhostHttpsPort,omitempty"`
-	SubdomainHost  string    `json:"subdomainHost,omitempty"`
-	AllowPorts     string    `json:"allowPorts,omitempty"`
-	FrpVersion     string    `json:"frpVersion"`
-	InstallDir     string    `json:"installDir"`
-	ConfigPath     string    `json:"configPath"`
-	ServiceName    string    `json:"serviceName"`
-	CreatedAt      time.Time `json:"createdAt"`
-	UpdatedAt      time.Time `json:"updatedAt"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Host    string `json:"host"`
+	Local   bool   `json:"local,omitempty"` // deployed on the machine frpdeck runs on: no SSH needed
+	SSHPort int    `json:"sshPort"`
+	SSHUser string `json:"sshUser"`
+	HasSSH  bool   `json:"hasSsh"` // ops can be run: over SSH, or locally for a local node
+	// SSHAuth is how a remote node is logged into over SSH: "key", "password"
+	// or "key+password". SSHKeyInfo says what the stored private key is (type,
+	// fingerprint), and none of the key itself. An encrypted key is named
+	// without being unlocked, so a PEM or PKCS#8 one tells only its format.
+	SSHAuth        string        `json:"sshAuth,omitempty"`
+	SSHKeyInfo     *sshx.KeyInfo `json:"sshKeyInfo,omitempty"`
+	BindPort       int           `json:"bindPort"`
+	DashboardURL   string        `json:"dashboardUrl"`
+	DashboardPort  int           `json:"dashboardPort"`
+	DashboardUser  string        `json:"dashboardUser"`
+	DashboardTLS   bool          `json:"dashboardTls,omitempty"`
+	TLSOnly        bool          `json:"tlsOnly,omitempty"`
+	VhostHTTPPort  int           `json:"vhostHttpPort,omitempty"`
+	VhostHTTPSPort int           `json:"vhostHttpsPort,omitempty"`
+	SubdomainHost  string        `json:"subdomainHost,omitempty"`
+	AllowPorts     string        `json:"allowPorts,omitempty"`
+	FrpVersion     string        `json:"frpVersion"`
+	InstallDir     string        `json:"installDir"`
+	ConfigPath     string        `json:"configPath"`
+	ServiceName    string        `json:"serviceName"`
+	CreatedAt      time.Time     `json:"createdAt"`
+	UpdatedAt      time.Time     `json:"updatedAt"`
 }
 
 // NodeCredentials reveals decrypted connection credentials on explicit request.
@@ -209,13 +216,14 @@ type NodeCredentials struct {
 }
 
 func (s *Service) toNodeView(n *store.Node) NodeView {
-	return NodeView{
+	v := NodeView{
 		ID:             n.ID,
 		Name:           n.Name,
 		Host:           n.Host,
+		Local:          n.Local,
 		SSHPort:        n.SSHPort,
 		SSHUser:        n.SSHUser,
-		HasSSH:         n.SSHUser != "" && (n.SSHPassword != "" || n.SSHKey != ""),
+		HasSSH:         n.Local || (n.SSHUser != "" && (n.SSHPassword != "" || n.SSHKey != "")),
 		BindPort:       n.BindPort,
 		DashboardURL:   n.DashboardURL(),
 		DashboardPort:  n.DashboardPort,
@@ -233,6 +241,31 @@ func (s *Service) toNodeView(n *store.Node) NodeView {
 		CreatedAt:      n.CreatedAt,
 		UpdatedAt:      n.UpdatedAt,
 	}
+	v.SSHAuth = sshAuthOf(n)
+	if n.SSHKey != "" {
+		if key, err := s.Store.Decrypt(n.SSHKey); err == nil {
+			if info, err := sshx.InspectKey(key, ""); err == nil || sshx.IsKeyError(err) {
+				v.SSHKeyInfo = &info
+			}
+		}
+	}
+	return v
+}
+
+// sshAuthOf says which stored credentials a remote node logs in with.
+func sshAuthOf(n *store.Node) string {
+	if n.Local {
+		return ""
+	}
+	switch {
+	case n.SSHKey != "" && n.SSHPassword != "":
+		return "key+password"
+	case n.SSHKey != "":
+		return "key"
+	case n.SSHPassword != "":
+		return "password"
+	}
+	return ""
 }
 
 func (s *Service) ListNodes() ([]NodeView, error) {
@@ -336,18 +369,21 @@ type NodeLoginRequest struct {
 	DashboardTLS  bool   `json:"dashboardTls"`
 	Token         string `json:"token"`
 	TLSOnly       bool   `json:"tlsOnly"`
+	// Local: the frps runs on this machine, so service and config operations are
+	// done here rather than over SSH. Host then defaults to 127.0.0.1.
+	Local        *bool  `json:"local,omitempty"`
+	SudoPassword string `json:"sudoPassword,omitempty"`
 
 	// Optional SSH credentials for remote config/service ops
-	SSHPort      int    `json:"sshPort,omitempty"`
-	SSHUser      string `json:"sshUser,omitempty"`
-	SSHPassword  string `json:"sshPassword,omitempty"`
-	SSHKey       string `json:"sshKey,omitempty"`
-	SSHKeyPass   string `json:"sshKeyPass,omitempty"`
-	SudoPassword string `json:"sudoPassword,omitempty"`
-	SSHInsecure  bool   `json:"sshInsecure,omitempty"`
-	InstallDir   string `json:"installDir,omitempty"`
-	ServiceName  string `json:"serviceName,omitempty"`
-	SkipVerify   bool   `json:"skipVerify,omitempty"`
+	SSHPort     int    `json:"sshPort,omitempty"`
+	SSHUser     string `json:"sshUser,omitempty"`
+	SSHPassword string `json:"sshPassword,omitempty"`
+	SSHKey      string `json:"sshKey,omitempty"`
+	SSHKeyPass  string `json:"sshKeyPass,omitempty"`
+	SSHInsecure bool   `json:"sshInsecure,omitempty"`
+	InstallDir  string `json:"installDir,omitempty"`
+	ServiceName string `json:"serviceName,omitempty"`
+	SkipVerify  bool   `json:"skipVerify,omitempty"`
 }
 
 // LoginAndAddNode authenticates against an existing frps Dashboard with its
@@ -355,14 +391,29 @@ type NodeLoginRequest struct {
 func (s *Service) LoginAndAddNode(ctx context.Context, req NodeLoginRequest) (*NodeView, *frp.ServerInfo, error) {
 	req.Host = strings.TrimSpace(req.Host)
 	req.Name = strings.TrimSpace(req.Name)
+	local := req.Local != nil && *req.Local
 	if req.Host == "" {
-		return nil, nil, errors.New("host 不能为空")
+		if !local {
+			return nil, nil, errors.New("host 不能为空")
+		}
+		req.Host = deploy.LocalHost
 	}
 	if req.DashboardPort == 0 {
 		req.DashboardPort = 7500
 	}
 	if req.Name == "" {
 		req.Name = req.Host
+		if local && req.Host == deploy.LocalHost {
+			req.Name = "local"
+		}
+	}
+	// A private key is checked before anything else is done: one that cannot be
+	// read, or that is locked and came without its passphrase, is reported now
+	// rather than by the first operation that needs it.
+	if req.SSHKey != "" {
+		if _, err := sshx.ParseKey(req.SSHKey, req.SSHKeyPass); err != nil {
+			return nil, nil, err
+		}
 	}
 	scheme := "http"
 	if req.DashboardTLS {
@@ -416,6 +467,7 @@ func (s *Service) LoginAndAddNode(ctx context.Context, req NodeLoginRequest) (*N
 		ID:            store.NewID("node"),
 		Name:          req.Name,
 		Host:          req.Host,
+		Local:         local,
 		SSHPort:       defaultInt(req.SSHPort, 22),
 		SSHUser:       req.SSHUser,
 		SSHPassword:   encSSHPass,
@@ -468,6 +520,7 @@ type NodeUpdateRequest struct {
 	DashboardTLS  *bool  `json:"dashboardTls,omitempty"`
 	Token         string `json:"token,omitempty"`
 	TLSOnly       *bool  `json:"tlsOnly,omitempty"`
+	Local         *bool  `json:"local,omitempty"` // this machine (no SSH) or a remote host
 
 	SSHPort      int    `json:"sshPort,omitempty"`
 	SSHUser      string `json:"sshUser,omitempty"`
@@ -533,6 +586,9 @@ func (s *Service) UpdateNode(idOrName string, req NodeUpdateRequest) (*NodeView,
 			if req.TLSOnly != nil {
 				n.TLSOnly = *req.TLSOnly
 			}
+			if req.Local != nil {
+				n.Local = *req.Local
+			}
 			if req.SSHPort > 0 {
 				n.SSHPort = req.SSHPort
 			}
@@ -545,6 +601,9 @@ func (s *Service) UpdateNode(idOrName string, req NodeUpdateRequest) (*NodeView,
 					return err
 				}
 				n.SSHPassword = enc
+			}
+			if err := keyChange(s.Store, n, req); err != nil {
+				return err
 			}
 			if req.SSHKey != "" {
 				enc, err := s.Store.Encrypt(req.SSHKey)
@@ -588,6 +647,38 @@ func (s *Service) UpdateNode(idOrName string, req NodeUpdateRequest) (*NodeView,
 	}
 	v := s.toNodeView(updated)
 	return &v, nil
+}
+
+// keyChange checks the private key and passphrase an update would store,
+// against each other and against what stays as it is: a new key that comes
+// without a passphrase is opened with the stored one, and a passphrase that
+// comes without a key has to open the stored key. Nothing is changed until
+// they fit.
+func keyChange(st *store.Store, n *store.Node, req NodeUpdateRequest) error {
+	if req.SSHKey != "" {
+		pass := req.SSHKeyPass
+		if pass == "" {
+			var err error
+			if pass, err = st.Decrypt(n.SSHKeyPass); err != nil {
+				return err
+			}
+		}
+		_, err := sshx.ParseKey(req.SSHKey, pass)
+		return err
+	}
+	if req.SSHKeyPass != "" {
+		if n.SSHKey == "" {
+			return fmt.Errorf("%w：该节点还没有保存私钥，不能只设置私钥口令；请同时提供私钥", sshx.ErrKeyUnusable)
+		}
+		key, err := st.Decrypt(n.SSHKey)
+		if err != nil {
+			return err
+		}
+		if _, err := sshx.ParseKey(key, req.SSHKeyPass); err != nil {
+			return fmt.Errorf("新的私钥口令打不开已保存的私钥：%w", err)
+		}
+	}
+	return nil
 }
 
 func (s *Service) DeleteNode(idOrName string) error {
@@ -646,17 +737,20 @@ func (s *Service) NodeOverview(ctx context.Context, idOrName string) (*NodeOverv
 	}
 	ov.Online = true
 	ov.Info = info
-	if proxies, err := dc.AllProxies(ctx); err == nil {
+	if proxies, err := dc.AllProxies(ctx); err == nil && proxies != nil {
 		ov.Proxies = proxies
 		ov.UsedPorts = frp.UsedRemotePorts(proxies)
 	}
-	if clients, err := dc.Clients(ctx); err == nil {
+	if clients, err := dc.Clients(ctx); err == nil && clients != nil {
 		ov.Clients = clients
 	}
 	return ov, nil
 }
 
 func (s *Service) TestSSH(ctx context.Context, req deploy.ServerRequest) (map[string]any, error) {
+	if req.Local {
+		return s.probeLocal(ctx, req)
+	}
 	sshc, err := sshx.Dial(ctx, sshx.Target{
 		Host:           req.Host,
 		Port:           defaultInt(req.SSHPort, 22),
@@ -676,14 +770,58 @@ func (s *Service) TestSSH(ctx context.Context, req deploy.ServerRequest) (map[st
 	if err != nil {
 		return nil, err
 	}
-	parts := strings.Split(strings.TrimSpace(res.Stdout), "|")
+	info := targetFacts(strings.Split(strings.TrimSpace(res.Stdout), "|"))
+	info["host"] = req.Host
+	// A connection test is where an operator finds out that the machine already
+	// runs an frps, before a deploy does. The probe is read-only.
+	if info["hasSystemd"] == true {
+		req.SSHPort, req.SSHUser = defaultInt(req.SSHPort, 22), defaultStr(req.SSHUser, "root")
+		if scan, err := deploy.ProbeServer(ctx, s.Store, sshc, req); err != nil {
+			info["scanError"] = err.Error()
+		} else {
+			info["scan"] = scan
+		}
+	}
+	return info, nil
+}
+
+// targetFacts turns "os|arch|user|path of systemctl" into what a connection test
+// reports about the machine it reached.
+func targetFacts(parts []string) map[string]any {
 	info := map[string]any{"connected": true}
-	if len(parts) >= 4 {
-		goos, arch := frp.DetectRemotePlatform(parts[0], parts[1])
-		info["os"] = goos
-		info["arch"] = arch
-		info["user"] = parts[2]
-		info["hasSystemd"] = strings.TrimSpace(parts[3]) != ""
+	if len(parts) < 4 {
+		return info
+	}
+	goos, arch := frp.DetectRemotePlatform(parts[0], parts[1])
+	info["os"] = goos
+	info["arch"] = arch
+	info["user"] = parts[2]
+	info["hasSystemd"] = strings.TrimSpace(parts[3]) != ""
+	return info
+}
+
+// probeLocal is the connection test for this machine: the same facts, then the
+// same read-only probe an SSH connection test runs. No SSH is involved, and
+// nothing is modified; the probe runs as root when frpdeck is root or has sudo.
+func (s *Service) probeLocal(ctx context.Context, req deploy.ServerRequest) (map[string]any, error) {
+	parts, err := deploy.LocalFacts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	info := targetFacts(parts)
+	info["local"] = true
+	info["root"] = os.Geteuid() == 0
+	// The address the service is reached under, as the caller gave it or the default.
+	if req.Host == "" {
+		req.Host = deploy.LocalHost
+	}
+	info["host"] = req.Host
+	if info["hasSystemd"] == true {
+		if scan, err := deploy.ProbeLocal(ctx, s.Store, req); err != nil {
+			info["scanError"] = err.Error()
+		} else {
+			info["scan"] = scan
+		}
 	}
 	return info, nil
 }

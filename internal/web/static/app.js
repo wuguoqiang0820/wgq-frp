@@ -52,7 +52,10 @@
       throw new Error(data.error || '请重新登录');
     }
     if (!res.ok || data.ok === false) {
-      throw new Error(data.error || `请求失败 (${res.status})`);
+      const e = new Error(data.error || `请求失败 (${res.status})`);
+      e.details = data.details; // structured payload of the failure, e.g. details.scan
+      e.code = data.code; // why it failed, where the API says in a word (server_exists, key_passphrase_wrong ...)
+      throw e;
     }
     return data.data;
   }
@@ -157,6 +160,104 @@
     openModal('#modal-viewer');
   }
 
+  // ---------- private key (.pem) ----------
+  // A key field holds one private key, picked as a file or pasted as text; asks
+  // for the passphrase when the key is encrypted; and says what the key is once
+  // frpdeck has looked at it. frpdeck answers with the type and fingerprint of
+  // the key, never with the key.
+  async function inspectKey(key, passphrase) {
+    try {
+      return { ok: true, info: await api('/api/v1/ssh/key-info', { method: 'POST', body: { key, passphrase } }) };
+    } catch (err) {
+      return { ok: false, code: err.code, error: err.message, info: (err.details && err.details.info) || {} };
+    }
+  }
+
+  function initKeyField(root) {
+    const area = root.querySelector('textarea[name="sshKey"]');
+    const file = root.querySelector('input[type="file"]');
+    const pass = root.querySelector('input[name="sshKeyPass"]');
+    const preview = root.querySelector('.key-preview');
+    // A key field only shows its passphrase box for an encrypted key, unless
+    // it edits a node that may already have a passphrase to keep.
+    const passOnDemand = pass.classList.contains('key-pass');
+    let timer = null;
+    let seq = 0;
+    // A file picker hands over a whole file, so even text without a PEM header
+    // (a PuTTY .ppk, an ssh.com key, a DER file) is worth asking about. Text
+    // typed into the box may still be half a key: leave that alone.
+    let fromFile = false;
+
+    const needPass = (needed) => { if (passOnDemand) pass.classList.toggle('hidden', !needed); };
+    const show = (cls, html) => {
+      preview.className = `key-preview ${cls}`;
+      preview.innerHTML = html;
+    };
+    const clear = () => {
+      preview.classList.add('hidden');
+      preview.innerHTML = '';
+      needPass(false);
+    };
+    const fingerprint = (fp) => (fp ? `<br>指纹 <span class="mono">${esc(fp)}</span>` : '');
+
+    const ask = async () => {
+      const mine = ++seq;
+      const key = area.value.trim();
+      if (!key) { clear(); return; }
+      // Text that is still being typed is left alone. A whole line that is no
+      // key, such as a public key pasted by mistake, is reported as that.
+      if (!fromFile && !key.includes('-----BEGIN') && (key.includes('\n') || key.length < 40)) { clear(); return; }
+      const waiting = setTimeout(() => show('is-muted', '正在识别私钥...'), 150);
+      const res = await inspectKey(key, pass.value);
+      clearTimeout(waiting);
+      if (mine !== seq) return; // the key was edited while frpdeck looked at it
+      const info = res.info || {};
+      if (res.ok) {
+        needPass(info.encrypted);
+        const chosen = file.files && file.files[0] ? file.files[0].name : '';
+        const pub = info.publicKey || '';
+        show('is-ok', `✓ <b>${esc(info.label)}</b> · ${esc(info.formatLabel)} · ${info.encrypted ? '已加密，口令正确' : '未加密'}` +
+          (chosen ? ` · 来自 ${esc(chosen)}` : '') + (info.comment ? ` · ${esc(info.comment)}` : '') + fingerprint(info.fingerprint) +
+          (pub ? `<div class="key-pub">公钥 <span class="mono">${esc(pub.slice(0, 48))}…</span> ` +
+            `<button type="button" class="btn btn-ghost btn-xs" data-copy-pub>复制公钥</button></div>` : ''));
+        const copy = preview.querySelector('[data-copy-pub]');
+        if (copy) copy.addEventListener('click', () => copyText(pub));
+      } else if (res.code === 'key_passphrase_required') {
+        needPass(true);
+        show('is-warn', `⚠ ${esc(info.fingerprint ? `${info.label}（${info.formatLabel}）` : `${info.formatLabel} 格式的私钥`)} 已加密，请填写私钥口令 (passphrase)` +
+          fingerprint(info.fingerprint));
+      } else if (res.code === 'key_passphrase_wrong') {
+        needPass(true);
+        show('is-err', '✗ 私钥口令错误，请重新输入');
+      } else {
+        needPass(false);
+        show('is-err', `✗ ${esc(res.error)}`);
+      }
+    };
+
+    const soon = (ms) => { clearTimeout(timer); timer = setTimeout(ask, ms); };
+    area.addEventListener('input', () => { fromFile = false; soon(400); });
+    pass.addEventListener('input', () => soon(250));
+    file.addEventListener('change', async () => {
+      const chosen = file.files && file.files[0];
+      if (!chosen) return;
+      if (chosen.size > 256 * 1024) {
+        toast('这个文件太大，不是私钥文件（私钥一般只有几 KB）', 'err');
+        file.value = '';
+        return;
+      }
+      area.value = (await chosen.text()).trim();
+      fromFile = true;
+      ask();
+    });
+    // A form reset empties the key; it does so after the event, so look after it.
+    const form = root.closest('form');
+    if (form) form.addEventListener('reset', () => setTimeout(ask, 0));
+    ask();
+  }
+
+  $$('[data-key-field]').forEach(initKeyField);
+
   // ---------- Nodes ----------
   async function loadNodes() {
     try {
@@ -166,6 +267,34 @@
     } catch (err) {
       toast(err.message, 'err');
     }
+  }
+
+  // What a node logs in with over SSH, as the stored record says.
+  const SSH_LOGIN = { key: '私钥', password: '密码', 'key+password': '私钥+密码' };
+
+  // nodeVia says how a node's service is operated: locally, over SSH with the
+  // stored login, or not at all.
+  function nodeVia(n) {
+    if (n.local) return '本机 + API';
+    if (!n.hasSsh) return 'Dashboard';
+    return SSH_LOGIN[n.sshAuth] ? `SSH ${SSH_LOGIN[n.sshAuth]} + API` : 'SSH + API';
+  }
+
+  // sshVia says, for the ops tab, how the machine of a node is reached and
+  // with which key.
+  function sshVia(n) {
+    if (n.local) return 'frps 就在本机：运维命令直接执行，不经过 SSH。';
+    const who = `${n.sshUser || 'root'}@${n.host}:${n.sshPort || 22}`;
+    if (!n.hasSsh) return `没有保存 SSH 凭证：运维时用本机 ssh-agent 和 ~/.ssh 下的默认密钥连接 ${who}。`;
+    const ki = n.sshKeyInfo || {};
+    const how = n.sshAuth.includes('key') && ki.format
+      ? `私钥 ${ki.label || ''}（${ki.formatLabel || ''}${ki.encrypted ? '，已加密' : '，未加密'}${ki.fingerprint ? '，' + ki.fingerprint : ''}）${n.sshAuth === 'key+password' ? '，被拒时再用密码' : ''}`
+      : (n.sshAuth === 'password' ? '密码' : '本机 ssh-agent');
+    return `通过 SSH 连接 ${who}，使用${how}。`;
+  }
+
+  function selectedNode() {
+    return state.nodes.find((n) => n.id === state.selectedNodeId) || {};
   }
 
   function renderNodes() {
@@ -178,7 +307,7 @@
             <strong>${esc(n.name)}</strong>
             <div class="muted mono" style="font-size:12px">${esc(n.host)}:${n.bindPort}</div>
           </div>
-          <span class="badge ${n.hasSsh ? 'badge-info' : 'badge-subtle'}">${n.hasSsh ? 'SSH + API' : 'Dashboard'}</span>
+          <span class="badge ${n.hasSsh ? 'badge-info' : 'badge-subtle'}">${nodeVia(n)}</span>
         </div>
         <div class="kv-grid">
           <div class="kv-item"><span class="kv-label">Dashboard</span><span class="kv-value">:${n.dashboardPort} (${esc(n.dashboardUser)})</span></div>
@@ -202,7 +331,7 @@
     $$('[data-del-node]', grid).forEach((b) =>
       b.addEventListener('click', async (e) => {
         e.stopPropagation();
-        if (!confirm('仅从本地管理器移除该节点记录（不会卸载远端 frps）。确认移除？')) return;
+        if (!confirm('仅从本地管理器移除该节点记录（不会卸载机器上的 frps）。确认移除？')) return;
         try {
           await api(`/api/v1/nodes/${encodeURIComponent(b.dataset.delNode)}`, { method: 'DELETE' });
           if (state.selectedNodeId === b.dataset.delNode) {
@@ -229,7 +358,7 @@
       state.configLoadedNodeId = null;
       $('#nd-cfg-editor').value = '';
       $('#nd-save-cfg').disabled = true;
-      $('#nd-ops-output').textContent = '点击上方按钮通过 SSH 查看 frps 状态或日志...';
+      $('#nd-ops-output').textContent = '点击上方按钮查看 frps 状态或日志...';
       switchNodeTab('proxies');
     }
     renderNodes();
@@ -245,6 +374,7 @@
       const n = ov.node;
       $('#nd-title').textContent = n.name;
       $('#nd-subtitle').textContent = `${n.host}:${n.bindPort}  ·  Dashboard ${n.dashboardUrl}  ·  ID: ${n.id}`;
+      $('#nd-ops-via').textContent = sshVia(n);
 
       const badge = $('#nd-status-badge');
       if (ov.online) {
@@ -253,15 +383,18 @@
       } else {
         badge.className = 'badge badge-err';
         badge.textContent = 'Dashboard 离线 / 不可达';
-        $('#nd-alert').textContent = ov.error || '无法访问 Dashboard API，请检查安全组端口或通过 SSH 查看日志。';
+        $('#nd-alert').textContent = ov.error || `无法访问 Dashboard API，请检查安全组端口，或${n.local ? '在本机' : '通过 SSH'}查看日志。`;
         $('#nd-alert').classList.remove('hidden');
       }
 
       const info = ov.serverInfo || {};
+      // A list, never null: the empty state of a node nothing is registered with.
+      const proxies = ov.proxies || [];
+      const clients = ov.clients || [];
       $('#nd-stats').innerHTML = [
         ['客户端连接数', info.clientCounts ?? '-'],
         ['当前连接', info.curConns ?? '-'],
-        ['隧道总数', ov.proxies.length],
+        ['隧道总数', proxies.length],
         ['累计入站流量', ov.online ? formatBytes(info.totalTrafficIn) : '-'],
         ['累计出站流量', ov.online ? formatBytes(info.totalTrafficOut) : '-'],
         ['允许端口段', info.allowPortsStr || n.allowPorts || '不限制'],
@@ -271,7 +404,7 @@
       $('#nd-ports-summary').textContent = usedPorts.length ? `已占用远程端口：${usedPorts.join(', ')}` : '暂无已占用的远程端口';
 
       const ptb = $('#nd-proxies-tbody');
-      ptb.innerHTML = ov.proxies.length ? ov.proxies.map((p) => {
+      ptb.innerHTML = proxies.length ? proxies.map((p) => {
         const remote = p.conf?.remotePort
           ? `:${p.conf.remotePort}`
           : (p.conf?.customDomains?.join(', ') || p.conf?.subdomain || '-');
@@ -287,7 +420,7 @@
       }).join('') : `<tr><td colspan="7" class="muted">当前暂无隧道</td></tr>`;
 
       const ctb = $('#nd-clients-tbody');
-      ctb.innerHTML = ov.clients.length ? ov.clients.map((c) => `<tr>
+      ctb.innerHTML = clients.length ? clients.map((c) => `<tr>
         <td class="mono">${esc(c.clientID || c.key)}</td>
         <td>${esc(c.hostname || '-')}</td>
         <td class="mono">${esc(c.clientIP || '-')}</td>
@@ -329,6 +462,14 @@
     f.elements.installDir.value = n.installDir || '/opt/frpdeck-frps';
     f.elements.dashboardTls.checked = !!n.dashboardTls;
     f.elements.tlsOnly.checked = !!n.tlsOnly;
+    f.elements.local.checked = !!n.local;
+    // The stored key is not sent back to the browser; what it is, is.
+    const ki = n.sshKeyInfo || {};
+    const cur = f.querySelector('.key-current');
+    cur.textContent = ki.format
+      ? `已保存私钥：${ki.label || '私钥'} · ${ki.formatLabel || ''} · ${ki.encrypted ? '已加密' : '未加密'}${ki.fingerprint ? ' · ' + ki.fingerprint : ''}`
+      : '该节点还没有保存 SSH 私钥。';
+    cur.classList.remove('hidden');
     openModal('#modal-edit-node');
   });
 
@@ -349,10 +490,12 @@
       sshPassword: fd.get('sshPassword'),
       sudoPassword: fd.get('sudoPassword'),
       sshKey: fd.get('sshKey').trim(),
+      sshKeyPass: fd.get('sshKeyPass'),
       serviceName: fd.get('serviceName').trim(),
       installDir: fd.get('installDir').trim(),
       dashboardTls: fd.get('dashboardTls') === 'on',
       tlsOnly: fd.get('tlsOnly') === 'on',
+      local: fd.get('local') === 'on',
     };
     try {
       await api(`/api/v1/nodes/${encodeURIComponent(id)}`, { method: 'PUT', body });
@@ -408,8 +551,9 @@
     b.addEventListener('click', async () => {
       if (!state.selectedNodeId) return;
       const act = b.dataset.svcAct;
-      if (act === 'uninstall' && !confirm('确定通过 SSH 停止并彻底卸载远端服务器上的 frps 吗？')) return;
-      $('#nd-ops-output').textContent = `正在通过 SSH 执行 ${act} ...`;
+      const local = !!selectedNode().local;
+      if (act === 'uninstall' && !confirm(`确定停止并彻底卸载${local ? '本机' : '远端服务器'}上的 frps 吗？`)) return;
+      $('#nd-ops-output').textContent = `正在${local ? '在本机' : '通过 SSH'}执行 ${act} ...`;
       try {
         const res = await api(`/api/v1/nodes/${encodeURIComponent(state.selectedNodeId)}/service/${act}`, { method: 'POST' });
         $('#nd-ops-output').textContent = res.output || '(无输出)';
@@ -424,7 +568,7 @@
 
   $('#nd-fetch-logs').addEventListener('click', async () => {
     if (!state.selectedNodeId) return;
-    $('#nd-ops-output').textContent = '正在拉取远端 frps 日志...';
+    $('#nd-ops-output').textContent = '正在拉取 frps 日志...';
     try {
       const res = await api(`/api/v1/nodes/${encodeURIComponent(state.selectedNodeId)}/logs?lines=120`);
       $('#nd-ops-output').textContent = res.logs || '(日志为空)';
@@ -473,7 +617,18 @@
   });
 
   // Login Existing Node Modal
-  const openLoginModal = () => { $('#login-node-form').reset(); openModal('#modal-login-node'); };
+  // The frps to adopt is either on a remote host or on this machine; the host
+  // is optional for this machine.
+  const applyLoginTarget = () => {
+    const local = $('#login-local').checked;
+    $$('#login-node-form .ssh-only').forEach((el) => el.classList.toggle('hidden', local));
+    $$('#login-node-form .local-only').forEach((el) => el.classList.toggle('hidden', !local));
+    $('#login-host').required = !local;
+    $('#login-host-label').textContent = local ? '本机地址（可选，默认 127.0.0.1）' : '服务端 IP / 域名 *';
+    $('#login-host').placeholder = local ? '留空用 127.0.0.1' : '1.2.3.4';
+  };
+  $('#login-local').addEventListener('change', applyLoginTarget);
+  const openLoginModal = () => { $('#login-node-form').reset(); applyLoginTarget(); openModal('#modal-login-node'); };
   $('#btn-open-login-node').addEventListener('click', openLoginModal);
   $('#btn-open-login-node-empty').addEventListener('click', openLoginModal);
 
@@ -491,7 +646,11 @@
       sshUser: fd.get('sshUser').trim(),
       sshPassword: fd.get('sshPassword'),
       sshPort: Number(fd.get('sshPort')) || 22,
+      sshKey: fd.get('sshKey').trim(),
+      sshKeyPass: fd.get('sshKeyPass'),
       dashboardTls: fd.get('dashboardTls') === 'on',
+      local: fd.get('local') === 'on',
+      sudoPassword: fd.get('sudoPassword'),
     };
     try {
       const res = await api('/api/v1/nodes/login', { method: 'POST', body });
@@ -513,6 +672,7 @@
       sshPassword: fd.get('sshPassword'),
       sudoPassword: fd.get('sudoPassword'),
       sshKey: fd.get('sshKey').trim(),
+      sshKeyPass: fd.get('sshKeyPass'),
       sshInsecure: fd.get('sshInsecure') === 'on',
       saveSsh: fd.get('saveSsh') === 'on',
       bindPort: Number(fd.get('bindPort')) || 7000,
@@ -527,25 +687,138 @@
       frpVersion: fd.get('frpVersion').trim(),
       openFirewall: fd.get('openFirewall') === 'on',
       tlsOnly: fd.get('tlsOnly') === 'on',
+      force: fd.get('force') === 'on',
+      // Two kinds of target share the form: a remote host over SSH, or this machine.
+      local: fd.get('target') === 'local',
     };
   }
 
+  // applyDeployTarget shows the fields of the chosen target and words the
+  // buttons for it. The probe result belongs to the target it was taken on, so
+  // switching clears it.
+  function applyDeployTarget() {
+    const local = readDeployForm().local;
+    $$('#deploy-form .ssh-only').forEach((el) => el.classList.toggle('hidden', local));
+    $$('#deploy-target-switch .target-option').forEach((o) =>
+      o.classList.toggle('selected', o.querySelector('input').checked));
+    $('#deploy-host').required = !local;
+    $('#deploy-host').placeholder = local ? '留空用 127.0.0.1；也可填本机对外地址' : '例如：1.2.3.4';
+    $('#deploy-host-label').textContent = local ? '本机对外地址（可选）' : '服务器 IP / 域名 *';
+    $('#deploy-sudo-label').textContent = local ? 'Sudo 密码（frpdeck 以 root 运行或有免密 sudo 时留空）' : 'Sudo 密码（非 root 且非免密时）';
+    $('#deploy-sudo').placeholder = local ? '留空则尝试免密 sudo' : '留空则默认同 SSH 密码';
+    $('#deploy-save-label').textContent = local ? '加密保存 sudo 密码（用于后续运维）' : '加密保存 SSH 凭证（用于后续远程运维）';
+    $('#btn-test-ssh').textContent = local ? '探查本机' : '测试连接并探查';
+    $('#btn-deploy-submit').textContent = local ? '一键部署到本机' : '一键部署到服务器';
+    $('#deploy-target-hint').textContent = local
+      ? '不经过 SSH，直接安装到 frpdeck 所在的这台机器。需要 root 权限（frpdeck 以 root 运行，或提供 sudo 密码 / 免密 sudo）。'
+      : '通过 SSH 连接远程 Linux 服务器完成部署。';
+    $('#deploy-scan-card').classList.add('hidden');
+  }
+  $$('#deploy-form input[name="target"]').forEach((r) => r.addEventListener('change', applyDeployTarget));
+  applyDeployTarget();
+
+  // ---------- pre-deploy probe: what the target already runs ----------
+  // showScan renders one read-only scan of the target. Conflicts come first: they
+  // are what the operator has to act on. allowForce offers the takeover, which
+  // only exists for conflicts --force can resolve.
+  function showScan(scan, { allowForce = false } = {}) {
+    const conflicts = scan.conflicts || [];
+    const hard = conflicts.filter((c) => c.hard).length;
+    const where = scan.local ? '本机' : '目标机';
+    const card = $('#deploy-scan-card');
+    const badge = $('#deploy-scan-badge');
+    let badgeCls = 'badge badge-ok', badgeText = '未发现 frps', head;
+    if (conflicts.length) {
+      badgeCls = hard ? 'badge badge-err' : 'badge badge-warn';
+      badgeText = hard ? `${conflicts.length} 项冲突，${hard} 项无法覆盖` : `${conflicts.length} 项冲突`;
+      head = `<div class="alert alert-${hard ? 'error' : 'warn'}">
+        <div><strong>${conflicts.length} 项会阻止部署</strong></div>
+        <ul style="margin:6px 0 0;padding-left:18px">${conflicts.map((c) => `<li>${esc(c.message)}</li>`).join('')}</ul>
+        ${hard ? `<div class="muted" style="margin-top:8px;font-size:12px">被其他程序占用的端口不能强制覆盖：请更换端口，或先在${where}停止占用端口的程序。</div>` : ''}
+      </div>`;
+    } else if (scan.inPlace) {
+      badgeCls = 'badge badge-info'; badgeText = '本工具部署，将就地更新';
+      head = '<div class="alert alert-ok">这是本工具部署过的服务，本次部署会就地更新它。</div>';
+    } else if (scan.existing) {
+      badgeCls = 'badge badge-info'; badgeText = '已有 frps，不冲突';
+      head = `<div class="alert alert-ok">${where}已有 frps，但与本次部署的服务名、端口、安装目录都不冲突，可以继续。</div>`;
+    } else {
+      head = `<div class="alert alert-ok">${where}上没有已有的 frps 服务端，可以直接部署。</div>`;
+    }
+    const notes = (scan.summary || []).filter((line) => line !== '未发现已有的 frps 服务端');
+    const warnings = (scan.warnings || []).map((w) => `<div>· ${esc(w)}</div>`).join('');
+    const actions = [];
+    if (allowForce && conflicts.length && !hard) {
+      actions.push('<button type="button" id="btn-force-deploy" class="btn btn-danger btn-sm">仍然覆盖部署</button>');
+    }
+    badge.className = badgeCls;
+    badge.textContent = badgeText;
+    $('#deploy-scan-body').innerHTML = `
+      ${head}
+      ${notes.length ? `<div class="mono" style="white-space:pre-wrap;font-size:12px;line-height:1.7">${esc(notes.join('\n'))}</div>` : ''}
+      ${warnings ? `<div class="alert alert-warn" style="margin-top:12px">${warnings}</div>` : ''}
+      <div class="muted" style="font-size:12px;margin-top:10px">${esc(scan.methods || '')}</div>
+      ${actions.length ? `<div class="actions" style="margin-top:12px;align-items:flex-start;gap:12px">${actions.join('')}
+        <span class="muted" style="font-size:12px">覆盖部署：与本次部署冲突的旧 frps 会被停用，被替换的文件先备份到安装目录下的 backup-&lt;时间&gt;/。想改为管理已有的 frps，请用「纳管已有服务端」。</span></div>` : ''}
+    `;
+    card.classList.remove('hidden');
+  }
+
+  // "仍然覆盖部署" re-submits the form with force for exactly one attempt.
+  let forceNext = false;
+  document.addEventListener('click', (ev) => {
+    if (ev.target && ev.target.id === 'btn-force-deploy') {
+      forceNext = true;
+      $('#deploy-form').requestSubmit();
+    }
+  });
+
   $('#btn-test-ssh').addEventListener('click', async () => {
     const body = readDeployForm();
-    if (!body.host) { toast('请先填写服务器 IP / 域名', 'err'); return; }
+    if (!body.local && !body.host) { toast('请先填写服务器 IP / 域名', 'err'); return; }
+    const card = $('#deploy-scan-card');
+    const badge = $('#deploy-scan-badge');
+    const panel = $('#deploy-scan-body');
+    card.classList.remove('hidden');
+    badge.className = 'badge badge-info';
+    badge.textContent = body.local ? '探查本机中...' : '连接并探查中...';
+    panel.innerHTML = body.local
+      ? '<div class="muted">正在只读探查本机（不修改任何内容）...</div>'
+      : '<div class="muted">正在连接 SSH，并只读探查目标机（不修改任何内容）...</div>';
     try {
       const info = await api('/api/v1/deploy/test-ssh', { method: 'POST', body });
-      toast(`SSH 连接成功：${info.user}@${body.host} (${info.os}/${info.arch}, systemd=${info.hasSystemd ? '可用' : '不可用'})`, 'ok');
-    } catch (err) { toast(err.message, 'err'); }
+      const systemd = info.hasSystemd ? '可用' : '不可用';
+      toast(body.local
+        ? `本机：${info.os}/${info.arch}，systemd=${systemd}`
+        : `SSH 连接成功：${info.user}@${body.host} (${info.os}/${info.arch}, systemd=${systemd})`, 'ok');
+      if (info.scan) {
+        showScan(info.scan);
+      } else if (info.scanError) {
+        badge.className = 'badge badge-warn';
+        badge.textContent = '探查失败';
+        panel.innerHTML = `<div class="alert alert-warn">${body.local ? '探查本机上的 frps 失败' : `SSH 连接正常，但探查目标机上的 frps 失败`}：${esc(info.scanError)}</div>`;
+      } else {
+        badge.className = 'badge badge-subtle';
+        badge.textContent = '未探查';
+        panel.innerHTML = `<div class="alert alert-warn">${body.local ? '本机' : '目标机'}没有 systemd，未做探查；一键部署仅支持带 systemd 的 Linux。</div>`;
+      }
+    } catch (err) {
+      badge.className = 'badge badge-err';
+      badge.textContent = body.local ? '探查失败' : '连接失败';
+      panel.innerHTML = `<div class="alert alert-error">${esc(err.message)}</div>`;
+    }
   });
 
   $('#deploy-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const body = { ...readDeployForm(), async: true };
+    if (forceNext) body.force = true;
+    forceNext = false;
     const logEl = $('#deploy-log');
     const badge = $('#deploy-job-badge');
     const submitBtn = $('#btn-deploy-submit');
     $('#deploy-result-card').classList.add('hidden');
+    $('#deploy-scan-card').classList.add('hidden');
     logEl.textContent = '';
     badge.className = 'badge badge-info';
     badge.textContent = '部署中...';
@@ -569,7 +842,15 @@
           badge.className = 'badge badge-err';
           badge.textContent = '部署失败';
           logEl.textContent += '\n[ERROR] ' + (d.error || '未知错误') + '\n';
-          toast('部署失败: ' + (d.error || ''), 'err');
+          logEl.scrollTop = logEl.scrollHeight;
+          if (d.details && d.details.scan) {
+            // The deploy stopped on an existing frps before touching the target.
+            showScan(d.details.scan, { allowForce: true });
+            const where = d.details.scan.local ? '本机' : '目标机';
+            toast(`${where}已有 frps 或端口被占用，部署已中止（未修改${where}）`, 'err');
+          } else {
+            toast('部署失败: ' + (d.error || ''), 'err');
+          }
         }
       };
 
@@ -620,7 +901,16 @@
 
   function renderDeployResult(r) {
     $('#deploy-result-card').classList.remove('hidden');
+    const scanNotes = [];
+    if (r.forced) {
+      scanNotes.push(`<div class="alert alert-warn">已覆盖部署：与本次部署冲突的旧 frps 已停用，被替换的文件备份在 ${esc(r.backupDir || '安装目录下的 backup-<时间>/')}。</div>`);
+    } else if (r.inPlace) {
+      scanNotes.push('<div class="alert alert-ok">这是本工具之前部署的服务，本次已就地更新。</div>');
+    } else if (r.coexisting) {
+      scanNotes.push(`<div class="alert alert-ok">${r.local ? '本机' : '目标机'}上原有的 frps 与本次部署不冲突，已保留。</div>`);
+    }
     $('#deploy-result-body').innerHTML = `
+      ${scanNotes.join('')}
       <div class="alert ${r.healthOk ? 'alert-ok' : 'alert-warn'}">${esc(r.healthNote || '')}</div>
       <div class="kv-grid">
         <div class="kv-item"><span class="kv-label">服务器地址</span><span class="kv-value">${esc(r.host)}:${r.bindPort}</span></div>

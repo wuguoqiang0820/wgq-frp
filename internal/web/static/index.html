@@ -46,7 +46,7 @@
           <span id="nav-node-count" class="nav-count">0</span>
         </button>
         <button class="nav-item" data-view="deploy">
-          <span>SSH 一键部署</span>
+          <span>部署服务端</span>
         </button>
         <button class="nav-item" data-view="clients">
           <span>客户端与穿透</span>
@@ -73,15 +73,15 @@
           </div>
           <div class="actions">
             <button id="btn-open-login-node" class="btn btn-secondary">账号登录已有服务端</button>
-            <button class="btn btn-primary" data-jump="deploy">+ SSH 一键部署</button>
+            <button class="btn btn-primary" data-jump="deploy">+ 部署服务端</button>
           </div>
         </div>
 
         <div id="nodes-empty" class="empty-state hidden">
           <h3>还没有纳管的 FRP 服务端</h3>
-          <p class="muted">你可以填入公网机器的 SSH 信息一键部署 frps，或使用已有 frps 的 Dashboard 账号登录纳管。</p>
+          <p class="muted">可以填入公网机器的 SSH 信息一键部署 frps，也可以直接部署到本机；已有 frps 可用 Dashboard 账号登录纳管。</p>
           <div class="actions">
-            <button class="btn btn-primary" data-jump="deploy">SSH 一键部署服务端</button>
+            <button class="btn btn-primary" data-jump="deploy">部署服务端</button>
             <button id="btn-open-login-node-empty" class="btn btn-secondary">账号登录已有服务端</button>
           </div>
         </div>
@@ -115,7 +115,7 @@
           <div class="tabs">
             <button class="tab active" data-nd-tab="proxies">在线隧道</button>
             <button class="tab" data-nd-tab="clients">已连客户端</button>
-            <button class="tab" data-nd-tab="ops">SSH 运维与日志</button>
+            <button class="tab" data-nd-tab="ops">运维与日志</button>
             <button class="tab" data-nd-tab="config">编辑 frps.toml</button>
           </div>
 
@@ -157,14 +157,15 @@
                 <button class="btn btn-secondary btn-sm" data-svc-act="stop">停止</button>
                 <button id="nd-fetch-logs" class="btn btn-secondary btn-sm">拉取日志</button>
               </div>
-              <button class="btn btn-danger btn-sm" data-svc-act="uninstall">卸载远端 frps</button>
+              <button class="btn btn-danger btn-sm" data-svc-act="uninstall">卸载 frps</button>
             </div>
-            <pre id="nd-ops-output" class="console">点击上方按钮通过 SSH 查看 frps 状态或日志...</pre>
+            <div id="nd-ops-via" class="muted key-via"></div>
+            <pre id="nd-ops-output" class="console">点击上方按钮查看 frps 状态或日志（远程节点通过 SSH，本机节点直接执行）...</pre>
           </div>
 
           <div id="nd-tab-config" class="tab-pane hidden">
             <div class="toolbar">
-              <span class="muted">保存前将自动在远端执行 <code class="mono">frps verify</code> 校验语法并同步本地记录</span>
+              <span class="muted">保存前将自动在目标机器上执行 <code class="mono">frps verify</code> 校验语法并同步本地记录</span>
               <div class="actions">
                 <button id="nd-load-cfg" class="btn btn-secondary btn-sm">重新读取</button>
                 <button id="nd-save-cfg" class="btn btn-primary btn-sm" disabled>校验保存并重启</button>
@@ -179,50 +180,69 @@
       <section id="view-deploy" class="view hidden">
         <div class="view-head">
           <div>
-            <h1>SSH 一键部署 FRP 服务端</h1>
-            <p class="muted">填入目标 Linux 服务器的 SSH 信息，自动完成架构探测、拉取/推送 frps、生成 TOML、注册 systemd 服务并验活纳管。</p>
+            <h1>一键部署 FRP 服务端</h1>
+            <p class="muted">部署到远程 Linux 服务器（SSH）或本机：自动完成架构探测、拉取 frps、生成 TOML、注册 systemd 服务并验活纳管。</p>
           </div>
         </div>
 
         <div class="split-2">
           <form id="deploy-form" class="card form-card">
-            <h3>1. SSH 连接信息</h3>
+            <h3>1. 部署目标</h3>
+            <div class="target-switch" id="deploy-target-switch">
+              <label class="target-option">
+                <input type="radio" name="target" value="ssh" checked>
+                <span><strong>远程服务器</strong><small>通过 SSH 部署</small></span>
+              </label>
+              <label class="target-option">
+                <input type="radio" name="target" value="local">
+                <span><strong>本机</strong><small>部署到 frpdeck 所在的机器</small></span>
+              </label>
+            </div>
+            <p class="muted" id="deploy-target-hint" style="font-size:12px;margin-top:8px"></p>
+
+            <h3 class="mt-20">2. 连接信息</h3>
             <div class="form-grid">
               <label class="field">
                 <span>节点名称（可选）</span>
                 <input name="name" placeholder="例如：阿里云-华北">
               </label>
               <label class="field">
-                <span>服务器 IP / 域名 *</span>
-                <input name="host" required placeholder="例如：1.2.3.4">
+                <span id="deploy-host-label">服务器 IP / 域名 *</span>
+                <input name="host" id="deploy-host" required placeholder="例如：1.2.3.4">
               </label>
-              <label class="field">
+              <label class="field ssh-only">
                 <span>SSH 端口</span>
                 <input name="sshPort" type="number" value="22">
               </label>
-              <label class="field">
+              <label class="field ssh-only">
                 <span>SSH 用户名</span>
                 <input name="sshUser" value="root">
               </label>
-              <label class="field">
+              <label class="field ssh-only">
                 <span>SSH 密码</span>
                 <input name="sshPassword" type="password" placeholder="密码或下方填写私钥">
               </label>
               <label class="field">
-                <span>Sudo 密码（非 root 且非免密时）</span>
-                <input name="sudoPassword" type="password" placeholder="留空则默认同 SSH 密码">
+                <span id="deploy-sudo-label">Sudo 密码（非 root 且非免密时）</span>
+                <input name="sudoPassword" id="deploy-sudo" type="password" placeholder="留空则默认同 SSH 密码">
               </label>
             </div>
-            <label class="field">
-              <span>SSH 私钥内容（可选，支持 PEM/OpenSSH；留空将使用密码或本机 ssh-agent）</span>
-              <textarea name="sshKey" rows="3" class="mono" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
-            </label>
+            <div class="field ssh-only" data-key-field>
+              <span class="key-head">
+                <span>SSH 私钥（可选）</span>
+                <label class="btn btn-secondary btn-xs">选择 .pem 文件<input type="file" name="sshKeyFile" accept=".pem,.key,id_rsa,id_ed25519" class="hidden"></label>
+              </span>
+              <textarea name="sshKey" rows="3" class="mono" spellcheck="false" autocomplete="off" placeholder="-----BEGIN RSA PRIVATE KEY-----&#10;选择文件，或把云厂商的 .pem / OpenSSH 私钥内容粘贴到这里"></textarea>
+              <input name="sshKeyPass" type="password" class="key-pass hidden" autocomplete="new-password" placeholder="私钥口令 (passphrase)">
+              <div class="key-preview hidden"></div>
+              <span class="muted" style="font-size:12px">支持云厂商的 .pem（PKCS#1）、OpenSSH、PKCS#8，RSA / ECDSA / Ed25519，可带口令加密。与密码都填时先试私钥；都留空则用本机 ssh-agent。私钥只提交给 frpdeck 加密保存，不会出现在日志和报错里。</span>
+            </div>
             <div class="row-gap">
-              <label class="checkbox"><input name="sshInsecure" type="checkbox"> 跳过主机密钥校验</label>
-              <label class="checkbox"><input name="saveSsh" type="checkbox" checked> 加密保存 SSH 凭证（用于后续远程运维）</label>
+              <label class="checkbox ssh-only"><input name="sshInsecure" type="checkbox"> 跳过主机密钥校验</label>
+              <label class="checkbox"><input name="saveSsh" type="checkbox" checked> <span id="deploy-save-label">加密保存 SSH 凭证（用于后续远程运维）</span></label>
             </div>
 
-            <h3 class="mt-20">2. FRP 服务端参数</h3>
+            <h3 class="mt-20">3. FRP 服务端参数</h3>
             <div class="form-grid">
               <label class="field">
                 <span>frps 绑定端口 (bindPort)</span>
@@ -237,11 +257,11 @@
                 <input name="dashboardUser" value="admin">
               </label>
               <label class="field">
-                <span>Dashboard 密码（留空随机生成）</span>
+                <span>Dashboard 密码（留空自动生成；已有节点则沿用）</span>
                 <input name="dashboardPassword" placeholder="自动生成高强度密码">
               </label>
               <label class="field">
-                <span>认证 Token（留空随机生成）</span>
+                <span>认证 Token（留空自动生成；已有节点则沿用）</span>
                 <input name="token" placeholder="自动生成高强度 Token">
               </label>
               <label class="field">
@@ -269,14 +289,28 @@
               <label class="checkbox"><input name="openFirewall" type="checkbox" checked> 自动放行 ufw/firewalld 端口</label>
               <label class="checkbox"><input name="tlsOnly" type="checkbox"> 强制仅允许 TLS 连接</label>
             </div>
+            <div class="row-gap">
+              <label class="checkbox"><input id="deploy-force" name="force" type="checkbox"> 发现已有的 frps 时仍然部署（备份并停用冲突的旧 frps）</label>
+            </div>
+            <div class="muted" style="font-size:12px;margin-top:8px">
+              部署前会先<b>只读探查</b>目标机器（进程、监听端口、systemd 服务、容器、软件包、文件、其他自启项、Dashboard 指纹），远程与本机用同一套探查。
+              发现已有的 frps 或端口被占用时默认中止；勾选后才会备份并停用与之冲突的旧 frps。被其他程序占用的端口无法强制覆盖。
+            </div>
 
             <div class="actions mt-20">
-              <button type="button" id="btn-test-ssh" class="btn btn-secondary">测试 SSH 连接</button>
+              <button type="button" id="btn-test-ssh" class="btn btn-secondary">测试连接并探查</button>
               <button type="submit" id="btn-deploy-submit" class="btn btn-primary">一键部署到服务器</button>
             </div>
           </form>
 
           <div class="stack">
+            <div id="deploy-scan-card" class="card hidden">
+              <div class="card-head">
+                <h3>探查结果</h3>
+                <span id="deploy-scan-badge" class="badge badge-subtle">-</span>
+              </div>
+              <div id="deploy-scan-body"></div>
+            </div>
             <div class="card">
               <div class="card-head">
                 <h3>部署实时日志</h3>
@@ -368,8 +402,17 @@
             <pre class="console"># 查看机器可读命令规范 (给 Agent 自动发现)
 frpdeck schema --json
 
-# SSH 一键部署服务端并返回完整连接信息
+# 只读探查是否已有 frps（本机 / 远程主机 SSH），不部署
+frpdeck server scan --local --json
+frpdeck server scan --host 1.2.3.4 --user root --key-file ~/.ssh/id_ed25519 --json
+
+# 一键部署服务端并返回完整连接信息（部署前会先探查）：远程走 SSH，本机加 --local
 frpdeck server deploy --host 1.2.3.4 --user root --key-file ~/.ssh/id_ed25519 --json
+frpdeck server deploy --local --json
+
+# 用私钥登录：云厂商的 .pem（PKCS#1）、OpenSSH、PKCS#8 均可；加密的私钥用 --key-pass 给口令
+frpdeck server key-info ~/server.pem            # 查看私钥能否使用、类型、指纹、公钥
+frpdeck server deploy --host 1.2.3.4 --user root --key-file ~/server.pem --key-pass '***' --json
 
 # 使用账号密码登录已有服务端
 frpdeck server login --host 1.2.3.4 --dashboard-port 7500 --user admin --password '***' --json
@@ -403,17 +446,28 @@ frpdeck client deploy-local local-dev --mode user --json</pre>
       <form id="login-node-form">
         <div class="form-grid">
           <label class="field"><span>节点名称</span><input name="name" placeholder="可选"></label>
-          <label class="field"><span>服务端 IP / 域名 *</span><input name="host" required placeholder="1.2.3.4"></label>
+          <label class="field"><span id="login-host-label">服务端 IP / 域名 *</span><input name="host" id="login-host" required placeholder="1.2.3.4"></label>
           <label class="field"><span>Dashboard 端口</span><input name="dashboardPort" type="number" value="7500"></label>
           <label class="field"><span>frps 绑定端口</span><input name="bindPort" type="number" placeholder="自动识别或 7000"></label>
           <label class="field"><span>Dashboard 账号 *</span><input name="dashboardUser" value="admin" required></label>
           <label class="field"><span>Dashboard 密码 *</span><input name="dashboardPassword" type="password" required></label>
           <label class="field"><span>认证 Token（客户端连接用）</span><input name="token" placeholder="可选，用于客户端自动填充"></label>
-          <label class="field"><span>SSH 用户名（可选，用于运维）</span><input name="sshUser" placeholder="如 root"></label>
-          <label class="field"><span>SSH 密码（可选）</span><input name="sshPassword" type="password"></label>
-          <label class="field"><span>SSH 端口</span><input name="sshPort" type="number" value="22"></label>
+          <label class="field ssh-only"><span>SSH 用户名（可选，用于运维）</span><input name="sshUser" placeholder="如 root"></label>
+          <label class="field ssh-only"><span>SSH 密码（可选）</span><input name="sshPassword" type="password"></label>
+          <label class="field ssh-only"><span>SSH 端口</span><input name="sshPort" type="number" value="22"></label>
+          <label class="field local-only hidden"><span>Sudo 密码（可选，用于本机运维）</span><input name="sudoPassword" type="password" autocomplete="off" placeholder="frpdeck 以 root 运行或有免密 sudo 时留空"></label>
+        </div>
+        <div class="field ssh-only" data-key-field>
+          <span class="key-head">
+                <span>SSH 私钥（可选，用于运维）</span>
+                <label class="btn btn-secondary btn-xs">选择 .pem 文件<input type="file" name="sshKeyFile" accept=".pem,.key,id_rsa,id_ed25519" class="hidden"></label>
+              </span>
+          <textarea name="sshKey" rows="2" class="mono" spellcheck="false" autocomplete="off" placeholder="云厂商的 .pem、OpenSSH 或 PKCS#8 私钥，也可直接粘贴；与密码都留空则运维时用本机 ssh-agent"></textarea>
+          <input name="sshKeyPass" type="password" class="key-pass hidden" autocomplete="new-password" placeholder="私钥口令 (passphrase)">
+          <div class="key-preview hidden"></div>
         </div>
         <label class="checkbox"><input name="dashboardTls" type="checkbox"> Dashboard 使用 HTTPS</label>
+        <label class="checkbox" style="margin-top:8px"><input name="local" id="login-local" type="checkbox"> frps 就在本机（不经过 SSH，直接管理本机上的服务）</label>
         <div class="actions mt-20">
           <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
           <button type="submit" class="btn btn-primary">验证并登录纳管</button>
@@ -474,13 +528,23 @@ frpdeck client deploy-local local-dev --mode user --json</pre>
           <label class="field"><span>SSH 端口</span><input name="sshPort" type="number" value="22"></label>
           <label class="field"><span>SSH 新密码（留空不修改）</span><input name="sshPassword" type="password" placeholder="留空不修改"></label>
           <label class="field"><span>Sudo 新密码（留空不修改）</span><input name="sudoPassword" type="password" placeholder="留空不修改"></label>
-          <label class="field"><span>远端服务名</span><input name="serviceName" placeholder="frps"></label>
+          <label class="field"><span>服务名</span><input name="serviceName" placeholder="frps"></label>
         </div>
-        <label class="field"><span>远端安装目录</span><input name="installDir" placeholder="/opt/frpdeck-frps"></label>
-        <label class="field"><span>SSH 新私钥（留空不修改）</span><textarea name="sshKey" rows="2" class="mono" placeholder="留空不修改"></textarea></label>
+        <label class="field"><span>安装目录</span><input name="installDir" placeholder="/opt/frpdeck-frps"></label>
+        <div class="field" data-key-field>
+          <span class="key-head">
+                <span>SSH 私钥</span>
+                <label class="btn btn-secondary btn-xs">更换私钥文件<input type="file" name="sshKeyFile" accept=".pem,.key,id_rsa,id_ed25519" class="hidden"></label>
+              </span>
+          <div class="key-current muted hidden"></div>
+          <textarea name="sshKey" rows="2" class="mono" spellcheck="false" autocomplete="off" placeholder="更换私钥：选择文件或粘贴新的私钥内容（留空保持不变）"></textarea>
+          <input name="sshKeyPass" type="password" autocomplete="new-password" placeholder="新私钥口令（留空保持不变）">
+          <div class="key-preview hidden"></div>
+        </div>
         <div class="row-gap">
           <label class="checkbox"><input name="dashboardTls" type="checkbox"> Dashboard 使用 HTTPS</label>
           <label class="checkbox"><input name="tlsOnly" type="checkbox"> 强制仅 TLS 连接</label>
+          <label class="checkbox"><input name="local" type="checkbox"> frps 就在本机（运维时不经过 SSH）</label>
         </div>
         <div class="actions mt-20">
           <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
