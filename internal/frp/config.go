@@ -22,6 +22,8 @@ type ServerRenderOpts struct {
 	SubdomainHost  string
 	AllowPorts     string // e.g. "20000-30000,30001"
 	LogPath        string
+	HTTPPluginAddr string // e.g. "127.0.0.1:7502" for frpdeck-hub per-user auth
+	HTTPPluginPath string // default "/plugin"
 }
 
 // RenderServerTOML renders a modern frp v0.52+ TOML server configuration.
@@ -92,6 +94,17 @@ func RenderServerTOML(o ServerRenderOpts) (string, error) {
 				}
 			}
 		}
+	}
+	if strings.TrimSpace(o.HTTPPluginAddr) != "" {
+		pluginPath := strings.TrimSpace(o.HTTPPluginPath)
+		if pluginPath == "" {
+			pluginPath = "/plugin"
+		}
+		b.WriteString("\n[[httpPlugins]]\n")
+		b.WriteString("name = \"frpdeck-hub-auth\"\n")
+		fmt.Fprintf(&b, "addr = %q\n", strings.TrimSpace(o.HTTPPluginAddr))
+		fmt.Fprintf(&b, "path = %q\n", pluginPath)
+		b.WriteString("ops = [\"Login\", \"NewProxy\"]\n")
 	}
 	return b.String(), nil
 }
@@ -286,6 +299,8 @@ func parseAllowPorts(spec string) ([]portRange, error) {
 type ClientRenderOpts struct {
 	ServerAddr string
 	ServerPort int
+	User       string
+	UserToken  string // written to metadatas.token for frpdeck-hub per-user auth
 	Token      string
 	TLSEnable  bool
 	AdminPort  int
@@ -332,6 +347,12 @@ func RenderClientTOML(o ClientRenderOpts) (string, error) {
 	fmt.Fprintf(&b, "serverAddr = %q\n", o.ServerAddr)
 	fmt.Fprintf(&b, "serverPort = %d\n", o.ServerPort)
 	b.WriteString("loginFailExit = false\n")
+	if strings.TrimSpace(o.User) != "" {
+		fmt.Fprintf(&b, "user = %q\n", strings.TrimSpace(o.User))
+	}
+	if strings.TrimSpace(o.UserToken) != "" {
+		fmt.Fprintf(&b, "metadatas.token = %q\n", strings.TrimSpace(o.UserToken))
+	}
 
 	b.WriteString("\n[auth]\n")
 	b.WriteString("method = \"token\"\n")
@@ -463,6 +484,10 @@ func PlainClientOpts(st *store.Store, c *store.Client, logPath string) (ClientRe
 	if err != nil {
 		return ClientRenderOpts{}, err
 	}
+	userToken, err := st.Decrypt(c.UserToken)
+	if err != nil {
+		return ClientRenderOpts{}, err
+	}
 	adminPass, err := st.Decrypt(c.AdminPass)
 	if err != nil {
 		return ClientRenderOpts{}, err
@@ -504,6 +529,8 @@ func PlainClientOpts(st *store.Store, c *store.Client, logPath string) (ClientRe
 	return ClientRenderOpts{
 		ServerAddr: c.ServerAddr,
 		ServerPort: c.ServerPort,
+		User:       c.User,
+		UserToken:  userToken,
 		Token:      token,
 		TLSEnable:  c.TLSEnable,
 		AdminPort:  c.AdminPort,
