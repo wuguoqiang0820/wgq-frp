@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -83,7 +84,9 @@ func Run(args []string) int {
 		printRootHelp()
 		return ExitOK
 	case "version":
-		return emitOK(opts, map[string]any{"version": Version, "os": "linux"}, fmt.Sprintf("frpdeck %s\n", Version))
+		return emitOK(opts, map[string]any{"version": Version, "os": runtime.GOOS, "arch": runtime.GOARCH}, fmt.Sprintf("frpdeck %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH))
+	case "hub":
+		return cmdHub(opts, subArgs)
 	case "schema":
 		return cmdSchema(opts, subArgs)
 	case "skill":
@@ -293,6 +296,16 @@ func cmdServer(svc *app.Service, opts GlobalOpts, args []string) int {
 		return cmdServerKeyInfo(opts, args[1:])
 	case "login":
 		return cmdServerLogin(ctx, svc, opts, args[1:])
+	case "register":
+		return cmdServerRegister(ctx, svc, opts, args[1:])
+	case "hub-login":
+		return cmdServerHubLogin(ctx, svc, opts, args[1:])
+	case "uninstall":
+		return cmdServerUninstall(ctx, svc, opts, args[1:])
+	case "register-key":
+		return cmdServerRegisterKey(ctx, svc, opts, args[1:])
+	case "users":
+		return cmdServerUsers(ctx, svc, opts, args[1:])
 	case "update":
 		return cmdServerUpdate(svc, opts, args[1:])
 	case "list", "ls":
@@ -309,15 +322,25 @@ func cmdServer(svc *app.Service, opts GlobalOpts, args []string) int {
 		} else {
 			for _, n := range nodes {
 				via := "ssh"
-				if n.Local {
+				if n.HubEnabled {
+					if n.HubLoggedIn {
+						via = fmt.Sprintf("hub(%s/%s)", n.HubUsername, n.HubRole)
+					} else {
+						via = "hub(未登录)"
+					}
+				} else if n.Local {
 					via = "local"
 				} else if !n.HasSSH {
 					via = "dashboard-only"
 				} else if n.SSHAuth != "" {
 					via = "ssh(" + n.SSHAuth + ")"
 				}
-				fmt.Fprintf(&b, "%s\t%s\t%s:%d\tdashboard=:%d\tv%s\t%s\n",
-					n.ID, n.Name, n.Host, n.BindPort, n.DashboardPort, n.FrpVersion, via)
+				mgmtPort := n.DashboardPort
+				if n.HubEnabled && n.HubPort > 0 {
+					mgmtPort = n.HubPort
+				}
+				fmt.Fprintf(&b, "%s\t%s\t%s:%d\tmgmt=:%d\tv%s\t%s\n",
+					n.ID, n.Name, n.Host, n.BindPort, mgmtPort, n.FrpVersion, via)
 			}
 		}
 		return emitOK(opts, nodes, b.String())
@@ -370,16 +393,8 @@ func cmdServer(svc *app.Service, opts GlobalOpts, args []string) int {
 		if len(args) != 2 {
 			return emitErr(opts, ExitUsage, "用法: frpdeck server clear-offline <id-or-name>")
 		}
-		n, err := svc.FindNode(args[1])
-		if err != nil {
+		if err := svc.ClearOfflineProxies(ctx, args[1]); err != nil {
 			return emitErr(opts, codeForErr(err), err.Error())
-		}
-		dc, err := svc.DashboardForNode(n)
-		if err != nil {
-			return emitErr(opts, ExitGeneral, err.Error())
-		}
-		if err := dc.ClearOfflineProxies(ctx); err != nil {
-			return emitErr(opts, ExitNetwork, err.Error())
 		}
 		return emitOK(opts, map[string]any{"cleared": true}, "已清理离线隧道\n")
 
@@ -394,7 +409,7 @@ func cmdServer(svc *app.Service, opts GlobalOpts, args []string) int {
 		if err != nil {
 			return emitErr(opts, codeForErr(err), err.Error())
 		}
-		out, err := deploy.RemoteServiceAction(ctx, svc.Store, n, pos[1])
+		out, err := svc.NodeServiceAction(ctx, n.ID, pos[1])
 		if err != nil {
 			return emitErr(opts, codeForKeyOr(err, ExitNetwork), keyError(err, "").Error())
 		}
@@ -417,7 +432,7 @@ func cmdServer(svc *app.Service, opts GlobalOpts, args []string) int {
 		if err != nil {
 			return emitErr(opts, codeForErr(err), err.Error())
 		}
-		out, err := deploy.RemoteLogs(ctx, svc.Store, n, *lines)
+		out, err := svc.NodeLogs(ctx, n.ID, *lines)
 		if err != nil {
 			return emitErr(opts, codeForKeyOr(err, ExitNetwork), keyError(err, "").Error())
 		}
@@ -431,11 +446,11 @@ func cmdServer(svc *app.Service, opts GlobalOpts, args []string) int {
 		if err != nil {
 			return emitErr(opts, codeForErr(err), err.Error())
 		}
-		content, err := deploy.RemoteReadConfig(ctx, svc.Store, n)
+		cfgPath, content, err := svc.NodeReadConfig(ctx, n.ID)
 		if err != nil {
 			return emitErr(opts, codeForKeyOr(err, ExitNetwork), keyError(err, "").Error())
 		}
-		return emitOK(opts, map[string]any{"nodeId": n.ID, "configPath": n.ConfigPath, "content": content}, content)
+		return emitOK(opts, map[string]any{"nodeId": n.ID, "configPath": cfgPath, "content": content}, content)
 
 	case "config-set":
 		fs := newFlagSet("server config-set")
@@ -458,7 +473,7 @@ func cmdServer(svc *app.Service, opts GlobalOpts, args []string) int {
 		if err != nil {
 			return emitErr(opts, ExitUsage, err.Error())
 		}
-		if err := deploy.RemoteWriteConfig(ctx, svc.Store, n, string(data), *restart); err != nil {
+		if err := svc.NodeWriteConfig(ctx, n.ID, string(data), *restart); err != nil {
 			return emitErr(opts, ExitGeneral, err.Error())
 		}
 		return emitOK(opts, map[string]any{"nodeId": n.ID, "saved": true, "restarted": *restart}, "配置校验通过并已写入\n")
@@ -536,10 +551,19 @@ func cmdServerDeploy(ctx context.Context, svc *app.Service, opts GlobalOpts, arg
 	fs.StringVar(&req.InstallDir, "install-dir", "/opt/frpdeck-frps", "Install dir on the target (remote host, or this machine with --local)")
 	fs.StringVar(&req.ServiceName, "service-name", "frps", "systemd service name on the target")
 	fs.BoolVar(&req.OpenFirewall, "open-firewall", true, "Attempt to open ufw/firewalld ports")
-	fs.BoolVar(&req.Force, "force", false, "Deploy although frps already exists on the target: back up, then stop the old frps that conflicts")
+	fs.BoolVar(&req.Force, "force", false, "Deploy although frps already exists on the target (legacy non-Hub mode only)")
+	noHub := fs.Bool("no-hub", false, "Legacy mode: deploy plain frps without frpdeck-hub")
+	fs.IntVar(&req.HubPort, "hub-port", 0, "Remote Hub HTTPS port (default 7500)")
+	fs.StringVar(&req.HubBinPath, "hub-bin", "", "Explicit Linux frpdeck ELF binary path for cross-OS/arch deploy")
+	fs.StringVar(&req.HubBinaryURL, "hub-url", "", "Download URL template for Linux frpdeck Hub binary")
+	fs.BoolVar(&req.DisableHubTLS, "disable-hub-tls", false, "Disable TLS on remote Hub (not recommended)")
 
 	if err := fs.Parse(args); err != nil {
 		return emitErr(opts, ExitUsage, err.Error())
+	}
+	if !*noHub && !req.Local {
+		req.EnableHub = true
+		req.NoRedeploy = true
 	}
 	if fs.NArg() > 0 {
 		return emitErr(opts, ExitUsage, "多余的位置参数: "+strings.Join(fs.Args(), " "))
@@ -580,7 +604,21 @@ func cmdServerDeploy(ctx context.Context, svc *app.Service, opts GlobalOpts, arg
 			fmt.Fprintf(stderr, "已接管: 与本次部署冲突的旧 frps 已停用，被替换的文件备份在 %s\n", res.BackupDir)
 		}
 	}
-	human := fmt.Sprintf(`部署成功！
+	var human string
+	if res.HubEnabled {
+		human = fmt.Sprintf(`部署成功！
+Node ID        : %s
+Server         : %s:%d
+Hub URL        : %s
+TLS 指纹       : %s
+注册 Key       : %s  (请妥善保存，用于注册管理员与后续账号)
+FRP Version    : v%s
+Health         : %v (%s)
+Ports To Open  : %s
+`, res.NodeID, res.Host, res.BindPort, res.HubURL, res.HubCertFingerprint, res.RegisterKey,
+			res.FrpVersion, res.HealthOK, res.HealthNote, strings.Join(res.PortsToOpen, ", "))
+	} else {
+		human = fmt.Sprintf(`部署成功！
 Node ID        : %s
 Server         : %s:%d
 Token          : %s
@@ -591,8 +629,9 @@ FRP Version    : v%s
 Health         : %v (%s)
 Ports To Open  : %s
 `, res.NodeID, res.Host, res.BindPort, res.Token, res.DashboardURL,
-		res.DashboardUser, res.DashboardPass, res.FrpVersion,
-		res.HealthOK, res.HealthNote, strings.Join(res.PortsToOpen, ", "))
+			res.DashboardUser, res.DashboardPass, res.FrpVersion,
+			res.HealthOK, res.HealthNote, strings.Join(res.PortsToOpen, ", "))
+	}
 	return emitOK(opts, res, human)
 }
 
@@ -1277,7 +1316,7 @@ func formatJSON(v any) string {
 }
 
 func printRootHelp() {
-	fmt.Fprint(stdout, `frpdeck - 一站式 FRP 部署器 + 服务端管理器 + 内置/本地客户端 (Linux)
+	fmt.Fprint(stdout, `frpdeck - 一站式 FRP 部署器 + 远程 Hub 控制面 + 跨平台内置客户端 (Linux / Windows)
 
 用法:
   frpdeck [--json] [--home <dir>] <command> [args...]
@@ -1288,16 +1327,22 @@ func printRootHelp() {
 
 核心命令:
   serve                  启动 Web 控制台与 REST API (--addr 127.0.0.1:17500)
-  schema [command...]   输出面向 AI Agent 的完整命令清单与参数规范 (JSON)；带命令只看那几条，如 schema server deploy
+  hub                    运行远程 Hub 伴生控制面 (--config /opt/frpdeck-frps/hub/hub.json)
+  schema [command...]    输出面向 AI Agent 的完整命令清单与参数规范 (JSON)；带命令只看那几条，如 schema server deploy
   version                显示版本号
   auth                   管理本地管理员密码与 API Token
   settings               读取/修改默认 frp 版本与镜像源
 
-  server deploy          一键部署 frps 并自动纳管，部署前先只读探查已有的 frps：远程主机走 SSH，加 --local 部署到本机
-  server scan            只读探查是否已有 frps，不部署：--local 探查本机，--host <ip> 探查远程主机 (SSH)
-  server test-ssh        测试目标机 SSH 连通性，并只读探查目标机是否已有 frps
+  server deploy          通过 SSH 一键部署远程 frps + frpdeck-hub 并返回注册 Key（先探查，已部署不可重复部署）
+  server uninstall       通过 SSH 彻底卸载并回收远程 frps 与 frpdeck-hub（必须重新提供 SSH 凭证）
+  server register        使用首次部署返回的 Key 在远程 Hub 注册账号（首号为管理员，后续为普通用户）
+  server hub-login       在任意电脑使用账号密码登录远程 Hub 并自动同步 FRPC 接入凭证
+  server register-key <id> [--rotate]  管理员查看或重置远程 Hub 的注册 Key
+  server users <id>      管理员查看远程 Hub 已注册账号列表
+  server scan            只读探查是否已有 frps / frpdeck-hub，不部署：--local 探查本机，--host <ip> 探查远程主机 (SSH)
+  server test-ssh        测试目标机 SSH 连通性，并只读探查目标机是否已有 frps / frpdeck-hub
   server key-info <key>  查看私钥文件（.pem / OpenSSH / PKCS#8）能否使用，以及类型、指纹、公钥
-  server login           使用 Dashboard 账号密码登录并纳管已有 frps（本机的加 --local）
+  server login           传统模式：使用 Dashboard 账号密码登录并纳管已有 frps（本机的加 --local）
   server list            列出所有纳管服务端节点
   server get <id>        查看单个服务端节点详情
   server update <id>     更新节点名称、连接参数、Token、SSH 凭证或 --local（本机/远程）
@@ -1402,6 +1447,13 @@ func commandSchema() map[string]any {
 					fspec("--admin-password", "string", false, "Initialize admin password on first run"),
 				},
 			},
+			{
+				"command": "hub",
+				"summary": "Run the remote frpdeck-hub control plane daemon alongside frps (started by systemd on deployed Linux servers).",
+				"flags": []flagSpec{
+					fspec("--config", "string", false, "Path to hub.json (default /opt/frpdeck-frps/hub/hub.json)"),
+				},
+			},
 			{"command": "auth token", "summary": "Show or initialize the local REST API bearer token and its file path."},
 			{
 				"command": "auth init-password",
@@ -1501,8 +1553,71 @@ func commandSchema() map[string]any {
 					fspec("--install-dir", "string", false, "Install dir on the target (remote host, or this machine with --local) (default /opt/frpdeck-frps)"),
 					fspec("--service-name", "string", false, "systemd service name on the target (default frps)"),
 					fspec("--open-firewall", "bool", false, "Attempt to open ufw/firewalld ports (default true)"),
-					fspec("--force", "bool", false, "Deploy although frps exists on the target. The old frps that collides with this deploy is stopped and disabled (it does not start again after a reboot), and its token is not kept: its clients need the new one unless --token gives the old one. Replaced files are backed up to <install-dir>/backup-<time>/. Ports held by other programs are never overridden"),
+					fspec("--force", "bool", false, "Deploy although frps exists on the target (legacy non-Hub mode only)"),
+					fspec("--no-hub", "bool", false, "Legacy mode: deploy plain frps without frpdeck-hub"),
+					fspec("--hub-port", "int", false, "Remote Hub HTTPS port (default 7500)"),
+					fspec("--hub-bin", "string", false, "Explicit Linux frpdeck ELF binary path for cross-OS/arch deploy"),
+					fspec("--hub-url", "string", false, "Download URL template for Linux frpdeck Hub binary"),
+					fspec("--disable-hub-tls", "bool", false, "Disable TLS on remote Hub"),
 				},
+			},
+			{
+				"command": "server register",
+				"summary": "Register an account on a deployed remote frpdeck-hub using the reusable RegisterKey (first account becomes admin; subsequent accounts become standard users) and store the authenticated node locally.",
+				"flags": []flagSpec{
+					fspec("--node", "string", false, "Existing local node ID or name (optional)"),
+					fspec("--name", "string", false, "Display name for this node"),
+					fspec("--hub-url", "string", false, "Remote Hub URL (e.g. https://1.2.3.4:7500)"),
+					fspec("--host", "string", false, "Remote server IP or domain"),
+					fspec("--hub-port", "int", false, "Remote Hub port (default 7500)"),
+					fspec("--cert-fp", "string", false, "Expected Hub TLS SHA-256 fingerprint (optional, TOFU if empty)"),
+					fspec("--key", "string", true, "Registration Key returned on first deployment"),
+					fspec("--user", "string", true, "Username to register"),
+					fspec("--password", "string", true, "Password (min 6 chars)"),
+				},
+			},
+			{
+				"command": "server hub-login",
+				"summary": "Log into a remote frpdeck-hub with username and password from any Linux/Windows computer to connect FRPC and manage frps according to role (no SSH required).",
+				"flags": []flagSpec{
+					fspec("--node", "string", false, "Existing local node ID or name (optional)"),
+					fspec("--name", "string", false, "Display name for this node"),
+					fspec("--hub-url", "string", false, "Remote Hub URL (e.g. https://1.2.3.4:7500)"),
+					fspec("--host", "string", false, "Remote server IP or domain"),
+					fspec("--hub-port", "int", false, "Remote Hub port (default 7500)"),
+					fspec("--cert-fp", "string", false, "Expected Hub TLS SHA-256 fingerprint (optional, TOFU if empty)"),
+					fspec("--user", "string", true, "Hub account username"),
+					fspec("--password", "string", true, "Hub account password"),
+				},
+			},
+			{
+				"command": "server uninstall",
+				"summary": "Stop, remove and reclaim remote frps and frpdeck-hub strictly over SSH (always requires explicit SSH credentials).",
+				"flags": []flagSpec{
+					fspec("--node", "string", false, "Optional local node ID to remove after SSH uninstall"),
+					fspec("--host", "string", true, "Target server IP or domain"),
+					fspec("--ssh-port", "int", false, "SSH port (default 22)"),
+					fspec("--user", "string", false, "SSH user (default root)"),
+					fspec("--password", "string", false, "SSH password"),
+					fspec("--key-file", "string", false, "SSH private key file path"),
+					fspec("--key", "string", false, "SSH private key content"),
+					fspec("--key-pass", "string", false, "Encrypted private key passphrase"),
+					fspec("--sudo-password", "string", false, "Sudo password"),
+					fspec("--insecure", "bool", false, "Skip SSH host key check"),
+					fspec("--service-name", "string", false, "Optional service name override"),
+					fspec("--install-dir", "string", false, "Optional install dir override"),
+				},
+			},
+			{
+				"command": "server register-key <node>",
+				"summary": "Admin only: view or rotate the reusable registration key on a remote frpdeck-hub.",
+				"flags": []flagSpec{
+					fspec("--rotate", "bool", false, "Generate a new registration key"),
+				},
+			},
+			{
+				"command": "server users <node>",
+				"summary": "Admin only: list all registered accounts on a remote frpdeck-hub.",
 			},
 			{
 				"command": "server login",

@@ -37,11 +37,11 @@ type Server struct {
 }
 
 type deployJob struct {
-	ID     string               `json:"id"`
-	Status string               `json:"status"` // running | success | failed
-	Logs   []string             `json:"logs"`
-	Result *deploy.ServerResult `json:"result,omitempty"`
-	Error  string               `json:"error,omitempty"`
+	ID     string   `json:"id"`
+	Status string   `json:"status"` // running | success | failed
+	Logs   []string `json:"logs"`
+	Result any      `json:"result,omitempty"`
+	Error  string   `json:"error,omitempty"`
 	// Details carries the structured payload of a failure, e.g. the pre-deploy
 	// probe behind a conflict, so the UI can show it without re-running anything.
 	Details any `json:"details,omitempty"`
@@ -76,7 +76,7 @@ func (j *deployJob) appendLog(line string) {
 	j.mu.Unlock()
 }
 
-func (j *deployJob) finish(res *deploy.ServerResult, err error) {
+func (j *deployJob) finish(res any, err error) {
 	j.mu.Lock()
 	if err != nil {
 		j.Status = "failed"
@@ -93,14 +93,14 @@ func (j *deployJob) finish(res *deploy.ServerResult, err error) {
 	j.mu.Unlock()
 }
 
-func (j *deployJob) snapshot() (status string, logs []string, res *deploy.ServerResult, errStr string, details any) {
+func (j *deployJob) snapshot() (status string, logs []string, res any, errStr string, details any) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	cp := make([]string, len(j.Logs))
 	copy(cp, j.Logs)
-	var resCopy *deploy.ServerResult
-	if j.Result != nil {
-		r := *j.Result
+	var resCopy any = j.Result
+	if sr, ok := j.Result.(*deploy.ServerResult); ok && sr != nil {
+		r := *sr
 		if !j.finishedAt.IsZero() && time.Since(j.finishedAt) > jobSecretRedactTTL {
 			r.Token = ""
 			r.DashboardPass = ""
@@ -114,9 +114,11 @@ func (s *Server) pruneJobsLocked(now time.Time) {
 	for id, j := range s.jobs {
 		j.mu.Lock()
 		fin := j.finishedAt
-		if !fin.IsZero() && now.Sub(fin) > jobSecretRedactTTL && j.Result != nil {
-			j.Result.Token = ""
-			j.Result.DashboardPass = ""
+		if !fin.IsZero() && now.Sub(fin) > jobSecretRedactTTL {
+			if sr, ok := j.Result.(*deploy.ServerResult); ok && sr != nil {
+				sr.Token = ""
+				sr.DashboardPass = ""
+			}
 		}
 		expired := !fin.IsZero() && now.Sub(fin) > jobRetentionTTL
 		j.mu.Unlock()
@@ -176,12 +178,17 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/settings", a(s.handleGetSettings))
 	s.mux.HandleFunc("PUT /api/v1/settings", a(s.handlePutSettings))
 
-	// SSH deploy & jobs
+	// SSH deploy, uninstall & jobs
 	s.mux.HandleFunc("POST /api/v1/deploy/test-ssh", a(s.handleTestSSH))
 	s.mux.HandleFunc("POST /api/v1/ssh/key-info", a(s.handleKeyInfo))
 	s.mux.HandleFunc("POST /api/v1/deploy/server", a(s.handleDeployServer))
+	s.mux.HandleFunc("POST /api/v1/deploy/uninstall", a(s.handleUninstallServer))
 	s.mux.HandleFunc("GET /api/v1/deploy/jobs/{id}", a(s.handleGetJob))
 	s.mux.HandleFunc("GET /api/v1/deploy/jobs/{id}/stream", a(s.handleStreamJob))
+
+	// Remote Hub account onboarding & login (multi-computer, no SSH required)
+	s.mux.HandleFunc("POST /api/v1/hub/register", a(s.handleHubRegister))
+	s.mux.HandleFunc("POST /api/v1/hub/login", a(s.handleHubLogin))
 
 	// Nodes (frps servers)
 	s.mux.HandleFunc("GET /api/v1/nodes", a(s.handleListNodes))
@@ -197,6 +204,17 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/config", a(s.handleNodeGetConfig))
 	s.mux.HandleFunc("PUT /api/v1/nodes/{id}/config", a(s.handleNodePutConfig))
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/probe", a(s.handleNodeProbe))
+
+	// Hub-specific node account & RBAC management
+	s.mux.HandleFunc("POST /api/v1/nodes/{id}/hub/logout", a(s.handleHubLogout))
+	s.mux.HandleFunc("POST /api/v1/nodes/{id}/hub/sync", a(s.handleHubSync))
+	s.mux.HandleFunc("POST /api/v1/nodes/{id}/hub/password", a(s.handleHubChangePassword))
+	s.mux.HandleFunc("POST /api/v1/nodes/{id}/hub/frpc-token/rotate", a(s.handleHubRotateFrpcToken))
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/hub/users", a(s.handleHubListUsers))
+	s.mux.HandleFunc("PUT /api/v1/nodes/{id}/hub/users/{uid}", a(s.handleHubUpdateUser))
+	s.mux.HandleFunc("DELETE /api/v1/nodes/{id}/hub/users/{uid}", a(s.handleHubDeleteUser))
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/hub/register-key", a(s.handleHubGetRegisterKey))
+	s.mux.HandleFunc("POST /api/v1/nodes/{id}/hub/register-key/rotate", a(s.handleHubRotateRegisterKey))
 
 	// Clients (built-in frpc + local systemd service)
 	s.mux.HandleFunc("GET /api/v1/clients", a(s.handleListClients))
@@ -449,12 +467,21 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 // ---------- Deploy ----------
 
 func (s *Server) handleTestSSH(w http.ResponseWriter, r *http.Request) {
-	var req deploy.ServerRequest
-	if err := decodeJSON(r, &req); err != nil {
+	var payload struct {
+		deploy.ServerRequest
+		EnableHub *bool `json:"enableHub"`
+	}
+	if err := decodeJSON(r, &payload); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	info, err := s.App.TestSSH(r.Context(), req)
+	if payload.EnableHub != nil {
+		payload.ServerRequest.EnableHub = *payload.EnableHub
+	} else if !payload.ServerRequest.Local {
+		payload.ServerRequest.EnableHub = true
+		payload.ServerRequest.NoRedeploy = true
+	}
+	info, err := s.App.TestSSH(r.Context(), payload.ServerRequest)
 	if err != nil {
 		if sshx.IsKeyError(err) {
 			writeKeyErr(w, err, sshx.KeyInfo{})
@@ -489,15 +516,23 @@ func (s *Server) handleKeyInfo(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeployServer(w http.ResponseWriter, r *http.Request) {
 	var payload struct {
 		deploy.ServerRequest
-		Async   bool  `json:"async"`
-		SaveSSH *bool `json:"saveSsh"`
+		Async     bool  `json:"async"`
+		SaveSSH   *bool `json:"saveSsh"`
+		EnableHub *bool `json:"enableHub"`
 	}
 	if err := decodeJSON(r, &payload); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if payload.EnableHub != nil {
+		payload.ServerRequest.EnableHub = *payload.EnableHub
+	} else if !payload.ServerRequest.Local {
+		// Remote SSH deploys default to Hub mode with strict no-redeploy protection.
+		payload.ServerRequest.EnableHub = true
+		payload.ServerRequest.NoRedeploy = true
+	}
 	if payload.SaveSSH == nil {
-		payload.ServerRequest.SaveSSH = true
+		payload.ServerRequest.SaveSSH = !payload.ServerRequest.EnableHub
 	} else {
 		payload.ServerRequest.SaveSSH = *payload.SaveSSH
 	}
@@ -522,6 +557,41 @@ func (s *Server) handleDeployServer(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
 		res, err := deploy.DeployServer(ctx, s.App.Store, payload.ServerRequest, job.appendLog)
+		job.finish(res, err)
+	}()
+
+	writeOK(w, map[string]any{"jobId": job.ID, "status": "running"})
+}
+
+func (s *Server) handleUninstallServer(w http.ResponseWriter, r *http.Request) {
+	var payload struct {
+		deploy.UninstallRequest
+		Async bool `json:"async"`
+	}
+	if err := decodeJSON(r, &payload); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !payload.Async {
+		res, err := s.App.UninstallRemoteServer(r.Context(), payload.UninstallRequest, nil)
+		if err != nil {
+			writeDeployErr(w, err)
+			return
+		}
+		writeOK(w, res)
+		return
+	}
+
+	job := newDeployJob()
+	s.jobsMu.Lock()
+	s.pruneJobsLocked(time.Now())
+	s.jobs[job.ID] = job
+	s.jobsMu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		res, err := s.App.UninstallRemoteServer(ctx, payload.UninstallRequest, job.appendLog)
 		job.finish(res, err)
 	}()
 
@@ -686,76 +756,47 @@ func (s *Server) handleNodeOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClearOfflineProxies(w http.ResponseWriter, r *http.Request) {
-	n, err := s.App.FindNode(r.PathValue("id"))
-	if err != nil {
+	if err := s.App.ClearOfflineProxies(r.Context(), r.PathValue("id")); err != nil {
 		writeAppErr(w, err)
-		return
-	}
-	dc, err := s.App.DashboardForNode(n)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if err := dc.ClearOfflineProxies(r.Context()); err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	writeOK(w, map[string]any{"cleared": true})
 }
 
 func (s *Server) handleNodeServiceAction(w http.ResponseWriter, r *http.Request) {
-	n, err := s.App.FindNode(r.PathValue("id"))
+	id := r.PathValue("id")
+	action := r.PathValue("action")
+	out, err := s.App.NodeServiceAction(r.Context(), id, action)
 	if err != nil {
 		writeAppErr(w, err)
 		return
 	}
-	action := r.PathValue("action")
-	out, err := deploy.RemoteServiceAction(r.Context(), s.App.Store, n, action)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
-		return
-	}
 	if action == "uninstall" && r.URL.Query().Get("removeRecord") == "true" {
-		_ = s.App.DeleteNode(n.ID)
+		_ = s.App.DeleteNode(id)
 	}
 	writeOK(w, map[string]any{"action": action, "output": out})
 }
 
 func (s *Server) handleNodeLogs(w http.ResponseWriter, r *http.Request) {
-	n, err := s.App.FindNode(r.PathValue("id"))
+	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
+	out, err := s.App.NodeLogs(r.Context(), r.PathValue("id"), lines)
 	if err != nil {
 		writeAppErr(w, err)
-		return
-	}
-	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
-	out, err := deploy.RemoteLogs(r.Context(), s.App.Store, n, lines)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	writeOK(w, map[string]any{"logs": out})
 }
 
 func (s *Server) handleNodeGetConfig(w http.ResponseWriter, r *http.Request) {
-	n, err := s.App.FindNode(r.PathValue("id"))
+	cfgPath, content, err := s.App.NodeReadConfig(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeAppErr(w, err)
 		return
 	}
-	content, err := deploy.RemoteReadConfig(r.Context(), s.App.Store, n)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	writeOK(w, map[string]any{"configPath": n.ConfigPath, "content": content})
+	writeOK(w, map[string]any{"configPath": cfgPath, "content": content})
 }
 
 func (s *Server) handleNodePutConfig(w http.ResponseWriter, r *http.Request) {
-	n, err := s.App.FindNode(r.PathValue("id"))
-	if err != nil {
-		writeAppErr(w, err)
-		return
-	}
 	var body struct {
 		Content string `json:"content"`
 		Restart bool   `json:"restart"`
@@ -764,8 +805,8 @@ func (s *Server) handleNodePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := deploy.RemoteWriteConfig(r.Context(), s.App.Store, n, body.Content, body.Restart); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := s.App.NodeWriteConfig(r.Context(), r.PathValue("id"), body.Content, body.Restart); err != nil {
+		writeAppErr(w, err)
 		return
 	}
 	writeOK(w, map[string]any{"saved": true, "restarted": body.Restart})
@@ -778,16 +819,145 @@ func (s *Server) handleNodeProbe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bindOK, bindDur, bindMsg := deploy.ProbeTCP(n.Host, n.BindPort, 3*time.Second)
-	dashOK, dashDur, dashMsg := deploy.ProbeTCP(n.Host, n.DashboardPort, 3*time.Second)
+	mgmtPort := n.DashboardPort
+	if n.HubEnabled && n.HubPort > 0 {
+		mgmtPort = n.HubPort
+	}
+	dashOK, dashDur, dashMsg := deploy.ProbeTCP(n.Host, mgmtPort, 3*time.Second)
 	writeOK(w, map[string]any{
 		"host": n.Host,
 		"bindPort": map[string]any{
 			"port": n.BindPort, "reachable": bindOK, "latencyMs": bindDur.Milliseconds(), "message": bindMsg,
 		},
 		"dashboardPort": map[string]any{
-			"port": n.DashboardPort, "reachable": dashOK, "latencyMs": dashDur.Milliseconds(), "message": dashMsg,
+			"port": mgmtPort, "reachable": dashOK, "latencyMs": dashDur.Milliseconds(), "message": dashMsg,
 		},
 	})
+}
+
+// ---------- Remote Hub Account & Admin Handlers ----------
+
+func (s *Server) handleHubRegister(w http.ResponseWriter, r *http.Request) {
+	var req app.HubRegisterRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	view, authRes, err := s.App.HubRegisterNode(r.Context(), req)
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"node": view, "user": authRes.User})
+}
+
+func (s *Server) handleHubLogin(w http.ResponseWriter, r *http.Request) {
+	var req app.HubLoginRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	view, authRes, err := s.App.HubLoginNode(r.Context(), req)
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"node": view, "user": authRes.User})
+}
+
+func (s *Server) handleHubLogout(w http.ResponseWriter, r *http.Request) {
+	view, err := s.App.HubLogoutNode(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, view)
+}
+
+func (s *Server) handleHubSync(w http.ResponseWriter, r *http.Request) {
+	view, err := s.App.HubSyncNode(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, view)
+}
+
+func (s *Server) handleHubChangePassword(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		OldPassword string `json:"oldPassword"`
+		NewPassword string `json:"newPassword"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.App.HubChangePassword(r.Context(), r.PathValue("id"), body.OldPassword, body.NewPassword); err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"updated": true})
+}
+
+func (s *Server) handleHubRotateFrpcToken(w http.ResponseWriter, r *http.Request) {
+	view, err := s.App.HubRotateFrpcToken(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, view)
+}
+
+func (s *Server) handleHubListUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := s.App.HubListUsers(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, users)
+}
+
+func (s *Server) handleHubUpdateUser(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Role     *string `json:"role,omitempty"`
+		Disabled *bool   `json:"disabled,omitempty"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	u, err := s.App.HubUpdateUser(r.Context(), r.PathValue("id"), r.PathValue("uid"), body.Role, body.Disabled)
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, u)
+}
+
+func (s *Server) handleHubDeleteUser(w http.ResponseWriter, r *http.Request) {
+	if err := s.App.HubDeleteUser(r.Context(), r.PathValue("id"), r.PathValue("uid")); err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleHubGetRegisterKey(w http.ResponseWriter, r *http.Request) {
+	rk, err := s.App.HubGetRegisterKey(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"registerKey": rk})
+}
+
+func (s *Server) handleHubRotateRegisterKey(w http.ResponseWriter, r *http.Request) {
+	rk, err := s.App.HubRotateRegisterKey(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"registerKey": rk})
 }
 
 // ---------- Clients ----------

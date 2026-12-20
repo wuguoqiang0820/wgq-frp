@@ -197,11 +197,20 @@ type NodeView struct {
 	SubdomainHost  string        `json:"subdomainHost,omitempty"`
 	AllowPorts     string        `json:"allowPorts,omitempty"`
 	FrpVersion     string        `json:"frpVersion"`
-	InstallDir     string        `json:"installDir"`
-	ConfigPath     string        `json:"configPath"`
-	ServiceName    string        `json:"serviceName"`
-	CreatedAt      time.Time     `json:"createdAt"`
-	UpdatedAt      time.Time     `json:"updatedAt"`
+	InstallDir     string    `json:"installDir"`
+	ConfigPath     string    `json:"configPath"`
+	ServiceName    string    `json:"serviceName"`
+	HubEnabled     bool      `json:"hubEnabled,omitempty"`
+	HubURL         string    `json:"hubUrl,omitempty"`
+	HubPort        int       `json:"hubPort,omitempty"`
+	HubServiceName string    `json:"hubServiceName,omitempty"`
+	HubCertFP      string    `json:"hubCertFingerprint,omitempty"`
+	HubUsername    string    `json:"hubUsername,omitempty"`
+	HubRole        string    `json:"hubRole,omitempty"`
+	HubLoggedIn    bool      `json:"hubLoggedIn,omitempty"`
+	FrpcUser       string    `json:"frpcUser,omitempty"`
+	CreatedAt      time.Time `json:"createdAt"`
+	UpdatedAt      time.Time `json:"updatedAt"`
 }
 
 // NodeCredentials reveals decrypted connection credentials on explicit request.
@@ -238,6 +247,15 @@ func (s *Service) toNodeView(n *store.Node) NodeView {
 		InstallDir:     n.InstallDir,
 		ConfigPath:     n.ConfigPath,
 		ServiceName:    n.ServiceName,
+		HubEnabled:     n.HubEnabled,
+		HubURL:         n.HubURL,
+		HubPort:        n.HubPort,
+		HubServiceName: n.HubServiceName,
+		HubCertFP:      n.HubCertFP,
+		HubUsername:    n.HubUsername,
+		HubRole:        n.HubRole,
+		HubLoggedIn:    n.HubEnabled && n.HubToken != "",
+		FrpcUser:       n.FrpcUser,
 		CreatedAt:      n.CreatedAt,
 		UpdatedAt:      n.UpdatedAt,
 	}
@@ -720,6 +738,9 @@ func (s *Service) NodeOverview(ctx context.Context, idOrName string) (*NodeOverv
 	if err != nil {
 		return nil, err
 	}
+	if n.HubEnabled {
+		return s.hubNodeOverview(ctx, n)
+	}
 	dc, err := s.DashboardForNode(n)
 	if err != nil {
 		return nil, err
@@ -834,6 +855,7 @@ type ClientView struct {
 	NodeID       string                     `json:"nodeId,omitempty"`
 	ServerAddr   string                     `json:"serverAddr"`
 	ServerPort   int                        `json:"serverPort"`
+	User         string                     `json:"user,omitempty"`
 	TLSEnable    bool                       `json:"tlsEnable,omitempty"`
 	AdminPort    int                        `json:"adminPort"`
 	Proxies      []ProxyInput               `json:"proxies"`
@@ -943,6 +965,7 @@ func (s *Service) toClientView(ctx context.Context, c *store.Client) ClientView 
 		NodeID:       c.NodeID,
 		ServerAddr:   c.ServerAddr,
 		ServerPort:   c.ServerPort,
+		User:         c.User,
 		TLSEnable:    c.TLSEnable,
 		AdminPort:    c.AdminPort,
 		Proxies:      proxies,
@@ -992,6 +1015,8 @@ func (s *Service) CreateClient(ctx context.Context, req ClientUpsertRequest) (*C
 	serverAddr := strings.TrimSpace(req.ServerAddr)
 	serverPort := req.ServerPort
 	token := req.Token
+	frpcUser := ""
+	frpcUserToken := ""
 	tlsEnable := req.TLSEnable != nil && *req.TLSEnable
 	autoStart := req.AutoStart != nil && *req.AutoStart
 	frpVersion := req.FrpVersion
@@ -1002,6 +1027,13 @@ func (s *Service) CreateClient(ctx context.Context, req ClientUpsertRequest) (*C
 			return nil, fmt.Errorf("关联的服务端节点不存在: %s", req.NodeID)
 		}
 		req.NodeID = n.ID
+		if n.HubEnabled {
+			if n.HubToken == "" || n.FrpcUser == "" || n.FrpcUserToken == "" {
+				return nil, fmt.Errorf("%w: 请先用账号密码登录远程节点 %q，再创建穿透客户端", ErrAuth, n.Name)
+			}
+			frpcUser = n.FrpcUser
+			frpcUserToken, _ = s.Store.Decrypt(n.FrpcUserToken)
+		}
 		if serverAddr == "" {
 			serverAddr = n.Host
 		}
@@ -1037,6 +1069,10 @@ func (s *Service) CreateClient(ctx context.Context, req ClientUpsertRequest) (*C
 	if err != nil {
 		return nil, err
 	}
+	encUserTok, err := s.Store.Encrypt(frpcUserToken)
+	if err != nil {
+		return nil, err
+	}
 
 	now := time.Now()
 	c := &store.Client{
@@ -1045,6 +1081,8 @@ func (s *Service) CreateClient(ctx context.Context, req ClientUpsertRequest) (*C
 		NodeID:     req.NodeID,
 		ServerAddr: serverAddr,
 		ServerPort: serverPort,
+		User:       frpcUser,
+		UserToken:  encUserTok,
 		Token:      encTok,
 		TLSEnable:  tlsEnable,
 		Proxies:    proxies,
@@ -1104,6 +1142,9 @@ func (s *Service) UpdateClient(ctx context.Context, idOrName string, req ClientU
 			if req.NodeID != "" && req.NodeID != c.NodeID {
 				for _, n := range st.Nodes {
 					if n.ID == req.NodeID || n.Name == req.NodeID {
+						if n.HubEnabled && (n.HubToken == "" || n.FrpcUser == "" || n.FrpcUserToken == "") {
+							return fmt.Errorf("%w: 请先用账号密码登录远程节点 %q", ErrAuth, n.Name)
+						}
 						c.NodeID = n.ID
 						if req.ServerAddr == "" {
 							c.ServerAddr = n.Host
@@ -1113,6 +1154,13 @@ func (s *Service) UpdateClient(ctx context.Context, idOrName string, req ClientU
 						}
 						if req.Token == "" {
 							c.Token = n.Token
+						}
+						if n.HubEnabled {
+							c.User = n.FrpcUser
+							c.UserToken = n.FrpcUserToken
+						} else {
+							c.User = ""
+							c.UserToken = ""
 						}
 						break
 					}
@@ -1191,10 +1239,21 @@ func (s *Service) AddProxy(ctx context.Context, clientIDOrName string, p ProxyIn
 		p.Type = "tcp"
 	}
 
-	// Precheck remote port conflicts on the target frps node (best effort over Dashboard API).
+	// Precheck remote port conflicts on the target frps node (best effort over Hub or Dashboard API).
 	if p.RemotePort > 0 && (p.Type == "tcp" || p.Type == "udp") && c.NodeID != "" {
 		if n, err := s.FindNode(c.NodeID); err == nil {
-			if dc, err := s.DashboardForNode(n); err == nil {
+			if n.HubEnabled {
+				if hc, err := s.HubClientForNode(n); err == nil {
+					qctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+					hov, qerr := hc.Overview(qctx)
+					cancel()
+					if qerr == nil && hov != nil && hov.UsedPorts != nil {
+						if holder, taken := hov.UsedPorts[p.RemotePort]; taken && holder != p.Name && holder != c.User+"."+p.Name {
+							return nil, fmt.Errorf("%w: 远端 %s 端口 %d 已被在线隧道 %q 占用", ErrConflict, p.Type, p.RemotePort, holder)
+						}
+					}
+				}
+			} else if dc, err := s.DashboardForNode(n); err == nil {
 				qctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 				proxies, qerr := dc.AllProxies(qctx)
 				cancel()

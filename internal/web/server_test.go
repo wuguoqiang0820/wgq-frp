@@ -277,9 +277,10 @@ func TestDeployJobSecretRedactionAndEviction(t *testing.T) {
 	if !j1Exists || j2Exists {
 		t.Fatalf("eviction wrong: j1Exists=%v j2Exists=%v", j1Exists, j2Exists)
 	}
-	_, _, res, _, _ := j1.snapshot()
-	if res.Token != "" || res.DashboardPass != "" {
-		t.Fatalf("expected secrets redacted, got token=%q pass=%q", res.Token, res.DashboardPass)
+	_, _, rawRes, _, _ := j1.snapshot()
+	res, ok := rawRes.(*deploy.ServerResult)
+	if !ok || res == nil || res.Token != "" || res.DashboardPass != "" {
+		t.Fatalf("expected secrets redacted, got %#v", rawRes)
 	}
 }
 
