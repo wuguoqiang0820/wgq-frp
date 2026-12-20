@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"frpdeck/internal/frp"
+	"frpdeck/internal/hub"
 	"frpdeck/internal/sshx"
 	"frpdeck/internal/store"
 )
@@ -57,6 +59,21 @@ type ServerRequest struct {
 	// of DeployServer). Without it an existing frps or a port collision aborts the deploy.
 	Force bool `json:"force,omitempty"`
 
+	// EnableHub deploys the companion frpdeck-hub control plane alongside frps so
+	// clients can register accounts with the returned RegisterKey and log in via
+	// username/password across multiple computers.
+	EnableHub     bool   `json:"enableHub,omitempty"`
+	HubPort       int    `json:"hubPort,omitempty"`       // public management port (default 7500)
+	PluginPort    int    `json:"pluginPort,omitempty"`    // localhost-only frps plugin port (default hubPort+2)
+	HubBinPath    string `json:"hubBinPath,omitempty"`    // optional explicit Linux frpdeck binary path
+	HubBinaryURL  string `json:"hubBinaryUrl,omitempty"`  // optional Linux frpdeck download URL template
+	DisableHubTLS bool   `json:"disableHubTls,omitempty"` // default false (self-signed HTTPS on by default)
+
+	// NoRedeploy strictly forbids deploying onto a host that already has frps or
+	// frpdeck-hub installed, regardless of Force. Automatically enforced when
+	// EnableHub is true.
+	NoRedeploy bool `json:"noRedeploy,omitempty"`
+
 	// Local deploys on the machine frpdeck itself runs on, without SSH. The steps,
 	// the probe and the conflicts are the same as for a remote host; root is needed,
 	// directly or through SudoPassword. Host is then only the address the service is
@@ -90,6 +107,13 @@ type ServerResult struct {
 	HealthOK      bool     `json:"healthOk"`
 	HealthNote    string   `json:"healthNote,omitempty"`
 	Local         bool     `json:"local,omitempty"` // deployed on the machine frpdeck itself runs on
+	// Hub control-plane outputs returned on first deployment.
+	HubEnabled         bool   `json:"hubEnabled,omitempty"`
+	HubURL             string `json:"hubUrl,omitempty"`
+	HubPort            int    `json:"hubPort,omitempty"`
+	HubServiceName     string `json:"hubServiceName,omitempty"`
+	HubCertFingerprint string `json:"hubCertFingerprint,omitempty"`
+	RegisterKey        string `json:"registerKey,omitempty"`
 	// What the pre-deploy probe found on the target, and whether the deploy had to
 	// take over from an existing frps (BackupDir then holds the replaced files).
 	ScanSummary []string `json:"scanSummary,omitempty"`
@@ -119,7 +143,19 @@ func (r *ServerRequest) applyDefaults(st *store.Store) {
 	if r.BindPort == 0 {
 		r.BindPort = 7000
 	}
-	if r.DashboardPort == 0 {
+	if r.EnableHub {
+		r.NoRedeploy = true
+		if r.HubPort == 0 {
+			if r.DashboardPort > 0 {
+				r.HubPort = r.DashboardPort
+			} else {
+				r.HubPort = hub.DefaultHubPort
+			}
+		}
+		_, internalDash, pluginPort := resolveHubPorts(*r)
+		r.DashboardPort = internalDash
+		r.PluginPort = pluginPort
+	} else if r.DashboardPort == 0 {
 		r.DashboardPort = 7500
 	}
 	// A deploy aimed at a node the store already knows keeps that node's
@@ -376,9 +412,12 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 	logf("[3/8] 探查%s是否已有 frps（只读探查，不修改任何内容）...", where)
 	scan, scanErr := ScanExisting(ctx, sshc, *req, req.SudoPassword, ScanOptions{})
 	if scanErr != nil {
-		if !req.Force {
+		if req.EnableHub || req.NoRedeploy || !req.Force {
 			if errors.Is(scanErr, sshx.ErrSudoDenied) {
 				return nil, fmt.Errorf("部署前探查失败（未对%s做任何修改）: %w；请提供正确的 sudo 密码（--sudo-password）后重试", where, scanErr)
+			}
+			if req.EnableHub || req.NoRedeploy {
+				return nil, fmt.Errorf("部署前探查失败，无法确认%s是否已部署，已中止部署（未对%s做任何修改）: %w", where, where, scanErr)
 			}
 			return nil, fmt.Errorf("部署前探查失败，为避免覆盖%s已有的 frps 已中止（确认%s没有 frps 可用 --force 跳过探查）: %w", where, where, scanErr)
 		}
@@ -392,7 +431,7 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 		for _, w := range scan.Warnings {
 			logf("      注意: %s", w)
 		}
-		if scan.InPlace {
+		if scan.InPlace && !scan.AlreadyDeployed {
 			logf("      这是本工具部署的服务，将就地更新")
 		}
 		if len(scan.Conflicts) > 0 {
@@ -402,6 +441,9 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 			}
 		}
 		switch {
+		case scan.AlreadyDeployed:
+			return nil, &ServerExistsError{Scan: scan, Force: req.Force}
+
 		case len(scan.Conflicts) == 0 && len(scan.StaleFiles) > 0:
 			backupAt = fmt.Sprintf("%s/backup-%s", req.InstallDir, time.Now().Format("20060102-150405"))
 			logf("      先把安装目录内的旧 frps 文件备份到 %s", backupAt)
@@ -416,7 +458,7 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 		case len(scan.Conflicts) == 0:
 			// nothing in the way
 
-		case !req.Force || scan.HasHardConflicts():
+		case req.EnableHub || req.NoRedeploy || !req.Force || scan.HasHardConflicts():
 			return nil, &ServerExistsError{Scan: scan, Force: req.Force}
 
 		default:
@@ -515,11 +557,20 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 	}
 
 	logf("[6/8] 写入配置 %s 并校验 ...", cfgPath)
+	dashAddr := "0.0.0.0"
+	pluginAddr := ""
+	hubPort, internalDashPort, pluginPort := resolveHubPorts(*req)
+	if req.EnableHub {
+		dashAddr = "127.0.0.1"
+		req.DashboardPort = internalDashPort
+		req.PluginPort = pluginPort
+		pluginAddr = fmt.Sprintf("127.0.0.1:%d", pluginPort)
+	}
 	tomlContent, err := frp.RenderServerTOML(frp.ServerRenderOpts{
 		BindAddr:       "0.0.0.0",
 		BindPort:       req.BindPort,
 		Token:          req.Token,
-		DashboardAddr:  "0.0.0.0",
+		DashboardAddr:  dashAddr,
 		DashboardPort:  req.DashboardPort,
 		DashboardUser:  req.DashboardUser,
 		DashboardPass:  req.DashboardPass,
@@ -529,6 +580,8 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 		SubdomainHost:  req.SubdomainHost,
 		AllowPorts:     req.AllowPorts,
 		LogPath:        logPath,
+		HTTPPluginAddr: pluginAddr,
+		HTTPPluginPath: "/plugin",
 	})
 	if err != nil {
 		return nil, err
@@ -538,6 +591,101 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 	}
 	if res, err := sshc.RunSudo(ctx, fmt.Sprintf("%s verify -c %s", sq(binPath), sq(cfgPath)), req.SudoPassword); err != nil || !res.OK() {
 		return nil, fmt.Errorf("远端 frps 配置校验失败: %v %s", err, res.Output())
+	}
+
+	var registerKey, hubURL, hubCertFP, hubSvcName string
+	if req.EnableHub {
+		hubSvcName = hub.HubServiceName(req.ServiceName)
+		logf("      准备并部署伴生控制服务 %s (%s/%s, 端口 %d) ...", hubSvcName, goos, arch, hubPort)
+		hubBin, err := resolveHubBinary(ctx, st, goos, arch, *req, logf)
+		if err != nil {
+			return nil, err
+		}
+		hubBinPath := filepath.Join(req.InstallDir, "frpdeck")
+		tmpHubBin := fmt.Sprintf("/tmp/frpdeck-hub-%d", time.Now().UnixNano())
+		if err := sshc.Upload(ctx, bytes.NewReader(hubBin), tmpHubBin, 0o755); err != nil {
+			return nil, fmt.Errorf("上传 frpdeck Hub 二进制失败: %w", err)
+		}
+		defer func() {
+			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = sshc.Run(rctx, "rm -f "+sq(tmpHubBin))
+		}()
+		hubInstallCmd := fmt.Sprintf("mkdir -p %s/hub && install -m 0755 %s %s && rm -f %s",
+			sq(req.InstallDir), sq(tmpHubBin), sq(hubBinPath), sq(tmpHubBin))
+		if res, err := sshc.RunSudo(ctx, hubInstallCmd, req.SudoPassword); err != nil || !res.OK() {
+			return nil, fmt.Errorf("安装 frpdeck Hub 二进制失败: %v %s", err, res.Output())
+		}
+
+		registerKey = hub.GenerateRegisterKey()
+		hubDataDir := filepath.Join(req.InstallDir, "hub")
+		hubCfgPath := filepath.Join(hubDataDir, "hub.json")
+		hubCfg := hub.Config{
+			ListenAddr:        fmt.Sprintf("0.0.0.0:%d", hubPort),
+			PluginListenAddr:  pluginAddr,
+			DataDir:           hubDataDir,
+			TLSCertFile:       filepath.Join(hubDataDir, "tls.crt"),
+			TLSKeyFile:        filepath.Join(hubDataDir, "tls.key"),
+			DisableTLS:        req.DisableHubTLS,
+			HostHint:          req.Host,
+			FrpsInstallDir:    req.InstallDir,
+			FrpsBinPath:       binPath,
+			FrpsConfigPath:    cfgPath,
+			FrpsLogPath:       logPath,
+			FrpsServiceName:   req.ServiceName,
+			FrpsDashAddr:      "127.0.0.1",
+			FrpsDashPort:      req.DashboardPort,
+			FrpsDashUser:      req.DashboardUser,
+			FrpsDashPass:      req.DashboardPass,
+			FrpsBindPort:      req.BindPort,
+			FrpsToken:         req.Token,
+			FrpsTLSOnly:       req.TLSOnly,
+			FrpsVhostHTTP:     req.VhostHTTPPort,
+			FrpsVhostHTTPS:    req.VhostHTTPSPort,
+			FrpsSubdomainHost: req.SubdomainHost,
+			FrpsAllowPorts:    req.AllowPorts,
+			FrpsVersion:       req.FrpVersion,
+			InitRegisterKey:   registerKey,
+		}
+		hubCfgBytes, err := json.MarshalIndent(hubCfg, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		if err := sshc.WriteFile(ctx, hubCfgPath, hubCfgBytes, 0o600, true, req.SudoPassword); err != nil {
+			return nil, fmt.Errorf("写入 hub.json 失败: %w", err)
+		}
+
+		hubUnit := renderHubUnit(hubSvcName, hubBinPath, hubCfgPath, req.InstallDir)
+		hubUnitPath := fmt.Sprintf("/etc/systemd/system/%s.service", hubSvcName)
+		if err := sshc.WriteFile(ctx, hubUnitPath, []byte(hubUnit), 0o644, true, req.SudoPassword); err != nil {
+			return nil, fmt.Errorf("写入 Hub systemd unit 失败: %w", err)
+		}
+		startHubCmd := fmt.Sprintf("systemctl daemon-reload && systemctl enable --now %s && systemctl is-active %s",
+			hubSvcName, hubSvcName)
+		if res, err := sshc.RunSudo(ctx, startHubCmd, req.SudoPassword); err != nil || !res.OK() {
+			diag, _ := sshc.RunSudo(ctx, fmt.Sprintf("journalctl -u %s -n 25 --no-pager", hubSvcName), req.SudoPassword)
+			return nil, fmt.Errorf("启动 Hub systemd 服务失败: %s\n%s", res.Output(), diag.Output())
+		}
+		// Wait briefly for Hub to initialize TLS cert & write tls.fingerprint.
+		if !req.DisableHubTLS {
+			fpPath := filepath.Join(hubDataDir, "tls.fingerprint")
+			fpDeadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(fpDeadline) {
+				res, err := sshc.RunSudo(ctx, fmt.Sprintf("cat %s 2>/dev/null || true", sq(fpPath)), req.SudoPassword)
+				if err == nil {
+					if fp := hub.NormalizeFingerprint(res.Stdout); strings.HasPrefix(fp, "sha256:") {
+						hubCertFP = fp
+						break
+					}
+				}
+				time.Sleep(250 * time.Millisecond)
+			}
+		}
+		scheme := "https"
+		if req.DisableHubTLS {
+			scheme = "http"
+		}
+		hubURL = fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(req.Host, strconv.Itoa(hubPort)))
 	}
 
 	logf("[7/8] 注册并启动 systemd 服务 %s.service ...", req.ServiceName)
@@ -570,74 +718,120 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 	localCheck, _ := sshc.RunInput(ctx, localCheckCmd, curlCfg)
 
 	// Then probe from this machine directly over the network.
-	dashHostPort := net.JoinHostPort(req.Host, strconv.Itoa(req.DashboardPort))
-	dashURL := "http://" + dashHostPort
-	dc := frp.NewDashboardClient(dashURL, req.DashboardUser, req.DashboardPass, true)
 	healthOK := false
 	healthNote := ""
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := dc.ServerInfo(ctx); err == nil {
-			healthOK = true
-			break
+	if req.EnableHub {
+		hubLocalScheme := "https"
+		if req.DisableHubTLS {
+			hubLocalScheme = "http"
+		}
+		hubLocalCheck, _ := sshc.Run(ctx, fmt.Sprintf("curl -skf %s://127.0.0.1:%d/hub/api/v1/health >/dev/null && echo OK || echo FAIL", hubLocalScheme, hubPort))
+		hc := hub.NewClient(hub.ClientOptions{
+			BaseURL:         hubURL,
+			CertFingerprint: hubCertFP,
+			Timeout:         4 * time.Second,
+		})
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := hc.Health(ctx); err == nil {
+				if hubCertFP == "" && hc.SeenFingerprint() != "" {
+					hubCertFP = hc.SeenFingerprint()
+				}
+				healthOK = true
+				break
+			} else {
+				healthNote = err.Error()
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		if healthOK {
+			healthNote = "远程 Hub 控制接口与 frps 连通正常，请使用返回的 Key 注册首个管理员账号"
+			logf("      验收通过: %s", hubURL)
+		} else if strings.TrimSpace(hubLocalCheck.Stdout) == "OK" && strings.TrimSpace(localCheck.Stdout) == "OK" {
+			healthNote = fmt.Sprintf("frps 与 frpdeck-hub 已在%s正常运行，但本机无法直连 %s；请在云厂商安全组/防火墙放行端口: %s",
+				where, hubURL, strings.Join(portsToOpen, ", "))
+			logf("      警告: %s", healthNote)
 		} else {
-			healthNote = err.Error()
+			logf("      警告: 健康检查未通过: %s", healthNote)
 		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	if healthOK {
-		healthNote = "公网 Dashboard API 连通正常"
-		if req.Local {
-			healthNote = "Dashboard API 连通正常"
-		}
-		logf("      验收通过: %s", dashURL)
-	} else if strings.TrimSpace(localCheck.Stdout) == "OK" {
-		healthNote = fmt.Sprintf("frps 已在%s正常运行，但本机无法直连 %s；请在云厂商安全组/防火墙放行端口: %s",
-			where, dashHostPort, strings.Join(portsToOpen, ", "))
-		if req.Local {
-			// The service answers on loopback; the address given for it does not lead here.
-			healthNote = fmt.Sprintf("frps 已在本机正常运行，但通过地址 %s 访问不到；请确认它是本机网卡上的地址，并放行防火墙/安全组端口: %s",
-				dashHostPort, strings.Join(portsToOpen, ", "))
-		}
-		logf("      警告: %s", healthNote)
 	} else {
-		logf("      警告: 健康检查未通过: %s", healthNote)
+		dashHostPort := net.JoinHostPort(req.Host, strconv.Itoa(req.DashboardPort))
+		dashURL := "http://" + dashHostPort
+		dc := frp.NewDashboardClient(dashURL, req.DashboardUser, req.DashboardPass, true)
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := dc.ServerInfo(ctx); err == nil {
+				healthOK = true
+				break
+			} else {
+				healthNote = err.Error()
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		if healthOK {
+			healthNote = "公网 Dashboard API 连通正常"
+			if req.Local {
+				healthNote = "Dashboard API 连通正常"
+			}
+			logf("      验收通过: %s", dashURL)
+		} else if strings.TrimSpace(localCheck.Stdout) == "OK" {
+			healthNote = fmt.Sprintf("frps 已在%s正常运行，但本机无法直连 %s；请在云厂商安全组/防火墙放行端口: %s",
+				where, dashHostPort, strings.Join(portsToOpen, ", "))
+			if req.Local {
+				// The service answers on loopback; the address given for it does not lead here.
+				healthNote = fmt.Sprintf("frps 已在本机正常运行，但通过地址 %s 访问不到；请确认它是本机网卡上的地址，并放行防火墙/安全组端口: %s",
+					dashHostPort, strings.Join(portsToOpen, ", "))
+			}
+			logf("      警告: %s", healthNote)
+		} else {
+			logf("      警告: 健康检查未通过: %s", healthNote)
+		}
 	}
 
 	// Persist node in store (update existing node if host+bindPort match).
-	node, err := upsertNodeFromDeploy(st, *req, cfgPath)
+	node, err := upsertNodeFromDeploy(st, *req, cfgPath, hubURL, hubPort, hubSvcName, hubCertFP)
 	if err != nil {
 		return nil, fmt.Errorf("部署成功但保存节点信息失败: %w", err)
 	}
-	logf("部署完成！节点已自动纳管 (id=%s)", node.ID)
+	if req.EnableHub {
+		logf("部署完成！请妥善保存注册 Key，并用该 Key 注册首个管理员账号 (nodeId=%s)", node.ID)
+	} else {
+		logf("部署完成！节点已自动纳管 (id=%s)", node.ID)
+	}
 
 	return &ServerResult{
-		NodeID:        node.ID,
-		Name:          node.Name,
-		Host:          node.Host,
-		BindPort:      node.BindPort,
-		Token:         req.Token,
-		DashboardURL:  node.DashboardURL(),
-		DashboardPort: node.DashboardPort,
-		DashboardUser: node.DashboardUser,
-		DashboardPass: req.DashboardPass,
-		VhostHTTP:     node.VhostHTTPPort,
-		VhostHTTPS:    node.VhostHTTPSPort,
-		SubdomainHost: node.SubdomainHost,
-		AllowPorts:    node.AllowPorts,
-		FrpVersion:    node.FrpVersion,
-		ServiceName:   node.ServiceName,
-		ConfigPath:    node.ConfigPath,
-		PortsToOpen:   portsToOpen,
-		HealthOK:      healthOK,
-		HealthNote:    healthNote,
-		Local:         req.Local,
-		ScanSummary:   scanSummary(scan),
-		Forced:        forced,
-		BackupDir:     backupAt,
-		InPlace:       scan != nil && scan.InPlace,
-		Coexisting:    scan != nil && scan.Coexisting,
-		Logs:          lg.logs,
+		NodeID:             node.ID,
+		Name:               node.Name,
+		Host:               node.Host,
+		BindPort:           node.BindPort,
+		Token:              req.Token,
+		DashboardURL:       node.DashboardURL(),
+		DashboardPort:      node.DashboardPort,
+		DashboardUser:      node.DashboardUser,
+		DashboardPass:      req.DashboardPass,
+		VhostHTTP:          node.VhostHTTPPort,
+		VhostHTTPS:         node.VhostHTTPSPort,
+		SubdomainHost:      node.SubdomainHost,
+		AllowPorts:         node.AllowPorts,
+		FrpVersion:         node.FrpVersion,
+		ServiceName:        node.ServiceName,
+		ConfigPath:         node.ConfigPath,
+		PortsToOpen:        portsToOpen,
+		HealthOK:           healthOK,
+		HealthNote:         healthNote,
+		Local:              req.Local,
+		HubEnabled:         req.EnableHub,
+		HubURL:             hubURL,
+		HubPort:            hubPort,
+		HubServiceName:     hubSvcName,
+		HubCertFingerprint: hubCertFP,
+		RegisterKey:        registerKey,
+		ScanSummary:        scanSummary(scan),
+		Forced:             forced,
+		BackupDir:          backupAt,
+		InPlace:            scan != nil && scan.InPlace,
+		Coexisting:         scan != nil && scan.Coexisting,
+		Logs:               lg.logs,
 	}, nil
 }
 
@@ -649,7 +843,7 @@ func scanSummary(scan *ServerScan) []string {
 	return scan.Summary
 }
 
-func upsertNodeFromDeploy(st *store.Store, req ServerRequest, cfgPath string) (*store.Node, error) {
+func upsertNodeFromDeploy(st *store.Store, req ServerRequest, cfgPath, hubURL string, hubPort int, hubSvcName, hubCertFP string) (*store.Node, error) {
 	encTok, err := st.Encrypt(req.Token)
 	if err != nil {
 		return nil, err
@@ -717,6 +911,13 @@ func upsertNodeFromDeploy(st *store.Store, req ServerRequest, cfgPath string) (*
 		saved.ConfigPath = cfgPath
 		saved.ServiceName = req.ServiceName
 		saved.Firewall = req.OpenFirewall
+		if req.EnableHub {
+			saved.HubEnabled = true
+			saved.HubURL = hubURL
+			saved.HubPort = hubPort
+			saved.HubServiceName = hubSvcName
+			saved.HubCertFP = hubCertFP
+		}
 		saved.UpdatedAt = now
 		return nil
 	})
@@ -742,10 +943,76 @@ WantedBy=multi-user.target
 `, serviceName, workDir, binPath, cfgPath)
 }
 
+func renderHubUnit(serviceName, binPath, cfgPath, workDir string) string {
+	return fmt.Sprintf(`[Unit]
+Description=frpdeck hub control plane (%s) managed by frpdeck
+After=network-online.target syslog.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%s
+ExecStart=%s hub --config %s
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+`, serviceName, workDir, binPath, cfgPath)
+}
+
+// resolveHubPorts picks non-overlapping public HubPort, internal loopback
+// frps DashboardPort, and internal loopback frps HTTP plugin port.
+func resolveHubPorts(req ServerRequest) (hubPort, internalDashPort, pluginPort int) {
+	hubPort = req.HubPort
+	if hubPort <= 0 {
+		if req.DashboardPort > 0 {
+			hubPort = req.DashboardPort
+		} else {
+			hubPort = hub.DefaultHubPort
+		}
+	}
+	taken := map[int]bool{
+		hubPort:            true,
+		req.BindPort:       true,
+		req.VhostHTTPPort:  true,
+		req.VhostHTTPSPort: true,
+	}
+	nextFree := func(start int) int {
+		p := start
+		if p <= 0 {
+			p = hubPort + 1
+		}
+		for p <= 65535 {
+			if !taken[p] {
+				taken[p] = true
+				return p
+			}
+			p++
+		}
+		return start
+	}
+	internalDashPort = nextFree(hubPort + 1)
+	if req.PluginPort > 0 && !taken[req.PluginPort] {
+		pluginPort = req.PluginPort
+		taken[pluginPort] = true
+	} else {
+		pluginPort = nextFree(internalDashPort + 1)
+	}
+	return hubPort, internalDashPort, pluginPort
+}
+
 func buildPortsList(req ServerRequest) []string {
+	mgmtPort := req.DashboardPort
+	mgmtLabel := "Dashboard"
+	if req.EnableHub {
+		mgmtPort, _, _ = resolveHubPorts(req)
+		mgmtLabel = "frpdeck-hub HTTPS"
+	}
 	ports := []string{
 		fmt.Sprintf("%d/tcp (frps bind)", req.BindPort),
-		fmt.Sprintf("%d/tcp (Dashboard)", req.DashboardPort),
+		fmt.Sprintf("%d/tcp (%s)", mgmtPort, mgmtLabel),
 	}
 	if req.VhostHTTPPort > 0 {
 		ports = append(ports, fmt.Sprintf("%d/tcp (HTTP vhost)", req.VhostHTTPPort))
@@ -760,7 +1027,11 @@ func buildPortsList(req ServerRequest) []string {
 }
 
 func openRemoteFirewall(ctx context.Context, sshc remoteRunner, req ServerRequest, sudoPass string) string {
-	ports := []int{req.BindPort, req.DashboardPort}
+	mgmtPort := req.DashboardPort
+	if req.EnableHub {
+		mgmtPort, _, _ = resolveHubPorts(req)
+	}
+	ports := []int{req.BindPort, mgmtPort}
 	if req.VhostHTTPPort > 0 {
 		ports = append(ports, req.VhostHTTPPort)
 	}
@@ -883,8 +1154,12 @@ func RemoteServiceAction(ctx context.Context, st *store.Store, n *store.Node, ac
 		if dir == "" || dir == "/" || dir == "/opt" || dir == "/etc" {
 			return "", fmt.Errorf("拒绝卸载不安全的安装目录: %q", dir)
 		}
-		cmd = fmt.Sprintf("systemctl disable --now %s 2>/dev/null || true; rm -f /etc/systemd/system/%s.service; systemctl daemon-reload; rm -rf %s; echo uninstalled",
-			svc, svc, sq(dir))
+		hubSvc := n.HubServiceName
+		if hubSvc == "" {
+			hubSvc = hub.HubServiceName(svc)
+		}
+		cmd = fmt.Sprintf("systemctl disable --now %s %s 2>/dev/null || true; rm -f /etc/systemd/system/%s.service /etc/systemd/system/%s.service; systemctl daemon-reload; rm -rf %s; echo uninstalled",
+			svc, hubSvc, svc, hubSvc, sq(dir))
 	default:
 		return "", fmt.Errorf("不支持的操作: %q", action)
 	}

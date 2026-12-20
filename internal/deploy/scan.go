@@ -192,6 +192,28 @@ type ScanConflict struct {
 	Message string `json:"message"`
 }
 
+// ScanHubUnit is a systemd unit for frpdeck-hub detected on the target.
+type ScanHubUnit struct {
+	Name      string `json:"name"`
+	Active    string `json:"active,omitempty"`
+	Fragment  string `json:"fragment,omitempty"`
+	ExecStart string `json:"execStart,omitempty"`
+	Desc      string `json:"desc,omitempty"`
+}
+
+// ScanHubProc is a running `frpdeck hub` process detected on the target.
+type ScanHubProc struct {
+	PID  int    `json:"pid"`
+	Exe  string `json:"exe,omitempty"`
+	Args string `json:"args,omitempty"`
+}
+
+// ScanHubFile is a hub.json or hub-state.json file detected on disk.
+type ScanHubFile struct {
+	Path       string `json:"path"`
+	ListenAddr string `json:"listenAddr,omitempty"`
+}
+
 // ServerScan is the pre-deploy picture of the target host: what exists, found
 // with which methods, and how it relates to the intended deploy.
 type ServerScan struct {
@@ -207,6 +229,10 @@ type ServerScan struct {
 	Packages   []ScanPackage   `json:"packages"`
 	Files      []ScanFile      `json:"files"`
 	Dashboards []ScanDashboard `json:"dashboards"`
+	HubUnits   []ScanHubUnit   `json:"hubUnits,omitempty"`
+	HubProcs   []ScanHubProc   `json:"hubProcs,omitempty"`
+	HubFiles   []ScanHubFile   `json:"hubFiles,omitempty"`
+	HubPorts   []int           `json:"hubPorts,omitempty"`
 	Checks     []ScanCheck     `json:"checks"`
 	Warnings   []string        `json:"warnings,omitempty"`
 	Methods    string          `json:"methods,omitempty"` // which detection methods ran
@@ -216,13 +242,15 @@ type ServerScan struct {
 	Namesake *ScanUnit `json:"namesake,omitempty"`
 
 	// Assessment relative to the intended deploy, filled by Assess.
-	KnownNode  string         `json:"knownNode,omitempty"`  // this host is already a node in the local store
-	Existing   bool           `json:"existing"`             // some trace of an frps server
-	InPlace    bool           `json:"inPlace"`              // a frpdeck-deployed service will be updated in place
-	Coexisting bool           `json:"coexisting,omitempty"` // an frps stays and keeps running beside the new service
-	StaleFiles []string       `json:"staleFiles,omitempty"`
-	Conflicts  []ScanConflict `json:"conflicts"`
-	Summary    []string       `json:"summary"` // human-readable lines
+	KnownNode       string         `json:"knownNode,omitempty"`     // this host is already a node in the local store
+	Existing        bool           `json:"existing"`                // some trace of an frps server
+	HubDetected     bool           `json:"hubDetected,omitempty"`   // frpdeck-hub is already deployed on target
+	AlreadyDeployed bool           `json:"alreadyDeployed"`         // strict no-redeploy block triggered
+	InPlace         bool           `json:"inPlace"`                 // a frpdeck-deployed service will be updated in place
+	Coexisting      bool           `json:"coexisting,omitempty"`    // an frps stays and keeps running beside the new service
+	StaleFiles      []string       `json:"staleFiles,omitempty"`
+	Conflicts       []ScanConflict `json:"conflicts"`
+	Summary         []string       `json:"summary"` // human-readable lines
 }
 
 // ServerExistsError is returned by DeployServer when the pre-deploy probe found
@@ -237,6 +265,16 @@ type ServerExistsError struct {
 
 func (e *ServerExistsError) Error() string {
 	var b strings.Builder
+	if e.Scan.AlreadyDeployed {
+		fmt.Fprintf(&b, "部署已中止：%s已经部署了 frps / frpdeck 服务端，不可重复部署（未对%s做任何修改）\n发现的已有部署:\n", e.Scan.hostWord(), e.Scan.hostWord())
+		for _, c := range e.Scan.Conflicts {
+			fmt.Fprintf(&b, "  - %s\n", c.Message)
+		}
+		b.WriteString("处理建议:\n")
+		b.WriteString("  · 如需接入和管理已有服务：请使用首次部署返回的 Key 注册账号，或直接使用账号密码登录\n")
+		b.WriteString("  · 如需重新部署：请先通过 SSH 执行「卸载回收远程 frps」彻底清理旧服务后再部署\n")
+		return strings.TrimRight(b.String(), "\n")
+	}
 	fmt.Fprintf(&b, "部署已中止：%s已有 frps 或端口冲突（未对%s做任何修改）\n发现的问题:\n", e.Scan.hostWord(), e.Scan.hostWord())
 	for _, c := range e.Scan.Conflicts {
 		fmt.Fprintf(&b, "  - %s\n", c.Message)
@@ -438,6 +476,9 @@ func parseScanOutput(out string) (*ServerScan, error) {
 	began, ended := false, false
 	seenPort := map[[2]int]bool{}
 	seenFile := map[string]bool{}
+	seenHubUnit := map[string]bool{}
+	seenHubFile := map[string]bool{}
+	seenHubPort := map[int]bool{}
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		if !began {
@@ -556,6 +597,34 @@ func parseScanOutput(out string) (*ServerScan, error) {
 			if len(f) >= 6 {
 				sc.Dashboards = append(sc.Dashboards, ScanDashboard{Port: scanAtoi(get(2)), Code: scanAtoi(get(3)), Auth: get(4), Body: get(5)})
 			}
+		case "hubunit":
+			if len(f) >= 5 {
+				name := get(1)
+				if name != "" && !seenHubUnit[name] {
+					seenHubUnit[name] = true
+					sc.HubUnits = append(sc.HubUnits, ScanHubUnit{
+						Name:      name,
+						Active:    get(2),
+						Fragment:  get(3),
+						ExecStart: get(4),
+						Desc:      get(5),
+					})
+				}
+			}
+		case "hubproc":
+			if len(f) >= 4 {
+				sc.HubProcs = append(sc.HubProcs, ScanHubProc{PID: scanAtoi(get(1)), Exe: get(2), Args: get(3)})
+			}
+		case "hubfile":
+			if p := get(1); p != "" && !seenHubFile[p] {
+				seenHubFile[p] = true
+				sc.HubFiles = append(sc.HubFiles, ScanHubFile{Path: p, ListenAddr: get(2)})
+			}
+		case "hubhttp":
+			if port := scanAtoi(get(1)); port > 0 && !seenHubPort[port] {
+				seenHubPort[port] = true
+				sc.HubPorts = append(sc.HubPorts, port)
+			}
 		}
 	}
 	if !began || !ended {
@@ -611,6 +680,7 @@ func (sc *ServerScan) Assess(req ServerRequest, known *store.Node) {
 	reqPorts := requestedPorts(req)
 	sc.Conflicts = nil
 	sc.Existing, sc.InPlace, sc.Coexisting = false, false, false
+	sc.HubDetected, sc.AlreadyDeployed = false, false
 	sc.StaleFiles, sc.KnownNode = nil, ""
 	if known != nil && known.Host == req.Host {
 		sc.KnownNode = fmt.Sprintf("%s（服务 %s）", known.Name, known.ServiceName)
@@ -621,6 +691,20 @@ func (sc *ServerScan) Assess(req ServerRequest, known *store.Node) {
 	}
 	for i := range sc.Units {
 		u := &sc.Units[i]
+		// Do not classify frpdeck-hub companion units as frps units; record them under HubUnits instead.
+		if isHubUnit(u.Name, u.Desc, u.ExecStart) {
+			sc.HubDetected = true
+			if !sc.hasHubUnit(u.Name) {
+				sc.HubUnits = append(sc.HubUnits, ScanHubUnit{
+					Name:      u.Name,
+					Active:    u.Active,
+					Fragment:  u.Fragment,
+					ExecStart: u.ExecStart,
+					Desc:      u.Desc,
+				})
+			}
+			continue
+		}
 		text := u.Name + " " + u.Desc + " " + u.ExecStart
 		// A unit that runs a server process as its main process is a server unit whatever it is
 		// called: a renamed binary under a service of another name says frp nowhere else.
@@ -741,6 +825,9 @@ func (sc *ServerScan) Assess(req ServerRequest, known *store.Node) {
 		}
 	}
 	sc.Existing = sc.hasServer()
+	if len(sc.HubUnits) > 0 || len(sc.HubProcs) > 0 || len(sc.HubFiles) > 0 || len(sc.HubPorts) > 0 {
+		sc.HubDetected = true
+	}
 	for i := range sc.Ports {
 		sc.Ports[i].Requested = containsInt(reqPorts, sc.Ports[i].Port)
 	}
@@ -834,6 +921,21 @@ func (sc *ServerScan) Assess(req ServerRequest, known *store.Node) {
 	for _, d := range sc.Dashboards {
 		if d.IsFRPS() && containsInt(reqPorts, d.Port) && len(sc.listeners(d.Port)) == 0 {
 			add("dashboard", false, "%s %d 端口上已有 frps Dashboard 在响应，但未发现对应的监听进程", sc.hostWord(), d.Port)
+		}
+	}
+
+	// Strict no-duplicate-deployment guard: when Hub mode or NoRedeploy is enabled,
+	// refuse any deployment on a host that already has frpdeck-hub or frps installed.
+	if req.EnableHub || req.NoRedeploy {
+		if sc.HubDetected || sc.InPlace || sc.Existing {
+			sc.AlreadyDeployed = true
+			if sc.HubDetected {
+				add("deployed", true, "%s已部署 frpdeck-hub 控制服务，不可重复部署（请直接用 Key 注册/账密登录，或先通过 SSH 卸载回收）", sc.hostWord())
+			} else if sc.InPlace {
+				add("deployed", true, "%s已部署本工具管理的 frps 服务 (%s)，不可重复部署（如需重装请先通过 SSH 卸载回收）", sc.hostWord(), target)
+			} else {
+				add("deployed", true, "%s检测到已有 frps 服务或安装文件，不可重复部署（请先清理或通过 SSH 卸载回收后再部署）", sc.hostWord())
+			}
 		}
 	}
 
@@ -1119,6 +1221,23 @@ func bootKindLabel(kind string) string {
 func (sc *ServerScan) summaryLines(req ServerRequest) []string {
 	var lines, coexisting []string
 	reqPorts := requestedPorts(req)
+
+	for _, hu := range sc.HubUnits {
+		lines = append(lines, fmt.Sprintf("frpdeck-hub 服务: %s (状态 %s) %s", hu.Name, orDash(hu.Active), shortExec(hu.ExecStart)))
+	}
+	for _, hp := range sc.HubProcs {
+		lines = append(lines, fmt.Sprintf("frpdeck-hub 进程: pid %d %s", hp.PID, clip(oneLine(hp.Args), 100)))
+	}
+	for _, hf := range sc.HubFiles {
+		extra := ""
+		if hf.ListenAddr != "" {
+			extra = " (监听 " + hf.ListenAddr + ")"
+		}
+		lines = append(lines, fmt.Sprintf("frpdeck-hub 文件: %s%s", hf.Path, extra))
+	}
+	for _, hp := range sc.HubPorts {
+		lines = append(lines, fmt.Sprintf("frpdeck-hub 端口: %d 正在响应健康检查", hp))
+	}
 
 	for _, p := range sc.Processes {
 		if !p.FRPS {
@@ -1722,13 +1841,37 @@ cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk '$4 == "0A" { p = substr($2, 
 func requestedPorts(req ServerRequest) []int {
 	var ports []int
 	seen := map[int]bool{}
-	for _, p := range []int{req.BindPort, req.DashboardPort, req.VhostHTTPPort, req.VhostHTTPSPort} {
+	cands := []int{req.BindPort, req.DashboardPort, req.VhostHTTPPort, req.VhostHTTPSPort}
+	if req.EnableHub {
+		hp, dp, pp := resolveHubPorts(req)
+		cands = append(cands, hp, dp, pp)
+	}
+	for _, p := range cands {
 		if p > 0 && p <= 65535 && !seen[p] {
 			seen[p] = true
 			ports = append(ports, p)
 		}
 	}
 	return ports
+}
+
+func isHubUnit(name, desc, execStart string) bool {
+	nl := strings.ToLower(name)
+	dl := strings.ToLower(desc)
+	el := strings.ToLower(execStart)
+	if strings.HasSuffix(nl, "-hub.service") && (strings.Contains(dl, "frpdeck") || strings.Contains(el, "frpdeck") || strings.Contains(nl, "frp")) {
+		return true
+	}
+	return strings.Contains(el, "frpdeck") && strings.Contains(el, " hub")
+}
+
+func (sc *ServerScan) hasHubUnit(name string) bool {
+	for _, u := range sc.HubUnits {
+		if sameUnit(u.Name, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // KnownNodeForHost returns the stored node for host, or nil. A node reached the

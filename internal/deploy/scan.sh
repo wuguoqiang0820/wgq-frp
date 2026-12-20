@@ -505,4 +505,46 @@ fp() {
 emit check http ok
 for p in $(printf '%s\n' $DASH 7500 | sort -un); do fp "$p"; done
 
+# ---------- 9. frpdeck-hub presence (units, processes, config/state files, health) ----------
+if has systemctl; then
+  for u in $(systemctl list-units --all --type=service --plain --no-legend --no-pager 2>/dev/null | awk 'tolower($1) ~ /(frpdeck|hub)/ && tolower($0) ~ /frp/ {print $1}'; \
+            systemctl list-unit-files --type=service --plain --no-legend --no-pager 2>/dev/null | awk 'tolower($1) ~ /(frpdeck|hub)/ && tolower($1) ~ /frp/ {print $1}'); do
+    [ -n "$u" ] || continue
+    case "$u" in *-hub.service|*frpdeck-hub*.service)
+      st=$(systemctl show -p LoadState -p ActiveState -p FragmentPath -p ExecStart -p Description --value "$u" 2>/dev/null | tr '\n' '\t')
+      IFS=$T read -r hl ha hf he hd <<< "$st"
+      [ "$hl" = "not-found" ] && continue
+      emit hubunit "$u" "${ha:-unknown}" "${hf:--}" "${he:--}" "${hd:--}"
+    ;; esac
+  done
+fi
+for uf in /etc/systemd/system/*-hub.service /etc/systemd/system/frpdeck-hub*.service; do
+  [ -f "$uf" ] || continue
+  grep -qi 'frpdeck' "$uf" 2>/dev/null || continue
+  un=${uf##*/}
+  exec_line=$(grep -m1 '^ExecStart=' "$uf" 2>/dev/null | cut -d= -f2-)
+  desc_line=$(grep -m1 '^Description=' "$uf" 2>/dev/null | cut -d= -f2-)
+  emit hubunit "$un" "unitfile" "$uf" "${exec_line:--}" "${desc_line:--}"
+done
+for d in /proc/[0-9]*; do
+  [ -r "$d/cmdline" ] || continue
+  cmd=$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null | cut -c1-240)
+  case "$cmd" in *frpdeck*" hub"*|*frpdeck*" hub")
+    pid=${d#/proc/}
+    exe=$(readlink "$d/exe" 2>/dev/null)
+    emit hubproc "$pid" "${exe:-?}" "$cmd"
+  ;; esac
+done
+for hf in "$INSTALL/hub/hub.json" "$INSTALL/hub/hub-state.json" "/opt/frpdeck-frps/hub/hub.json" "/opt/frpdeck-frps/hub/hub-state.json"; do
+  [ -f "$hf" ] || continue
+  laddr=$(grep -m1 '"listenAddr"' "$hf" 2>/dev/null | sed -n 's/.*"listenAddr"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  emit hubfile "$hf" "${laddr:-}"
+done
+if has curl; then
+  for p in $(printf '%s\n' $DASH 7500 | sort -un); do
+    hb=$(curl -sk -m 2 "https://127.0.0.1:$p/hub/api/v1/health" 2>/dev/null || curl -s -m 2 "http://127.0.0.1:$p/hub/api/v1/health" 2>/dev/null)
+    case "$hb" in *frpdeck-hub*) emit hubhttp "$p" "$(printf '%s' "$hb" | cut -c1-160)";; esac
+  done
+fi
+
 emit END
