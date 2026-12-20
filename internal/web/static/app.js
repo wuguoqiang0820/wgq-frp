@@ -275,14 +275,31 @@
   // nodeVia says how a node's service is operated: locally, over SSH with the
   // stored login, or not at all.
   function nodeVia(n) {
+    if (n.hubEnabled) {
+      if (n.hubLoggedIn) {
+        return n.hubRole === 'admin' ? `Hub 管理员 · ${n.hubUsername}` : `Hub 用户 · ${n.hubUsername}`;
+      }
+      return 'Hub · 待注册/登录';
+    }
     if (n.local) return '本机 + API';
     if (!n.hasSsh) return 'Dashboard';
     return SSH_LOGIN[n.sshAuth] ? `SSH ${SSH_LOGIN[n.sshAuth]} + API` : 'SSH + API';
   }
 
+  function nodeBadgeClass(n) {
+    if (n.hubEnabled) {
+      if (!n.hubLoggedIn) return 'badge-warn';
+      return n.hubRole === 'admin' ? 'badge-ok' : 'badge-info';
+    }
+    return n.hasSsh ? 'badge-info' : 'badge-subtle';
+  }
+
   // sshVia says, for the ops tab, how the machine of a node is reached and
   // with which key.
   function sshVia(n) {
+    if (n.hubEnabled) {
+      return `通过远程 Hub HTTPS 控制面运维（无需 SSH，当前管理员账号：${n.hubUsername || '-'}）；卸载回收仍需通过 SSH 单独确认。`;
+    }
     if (n.local) return 'frps 就在本机：运维命令直接执行，不经过 SSH。';
     const who = `${n.sshUser || 'root'}@${n.host}:${n.sshPort || 22}`;
     if (!n.hasSsh) return `没有保存 SSH 凭证：运维时用本机 ssh-agent 和 ~/.ssh 下的默认密钥连接 ${who}。`;
@@ -300,30 +317,59 @@
   function renderNodes() {
     const grid = $('#nodes-grid');
     $('#nodes-empty').classList.toggle('hidden', state.nodes.length > 0);
-    grid.innerHTML = state.nodes.map((n) => `
+    grid.innerHTML = state.nodes.map((n) => {
+      const mgmtLine = n.hubEnabled
+        ? `<div class="kv-item"><span class="kv-label">Hub 地址</span><span class="kv-value">:${n.hubPort || 7500} (${esc(n.hubLoggedIn ? n.hubUsername : '未登录')})</span></div>`
+        : `<div class="kv-item"><span class="kv-label">Dashboard</span><span class="kv-value">:${n.dashboardPort} (${esc(n.dashboardUser)})</span></div>`;
+      const actionBtns = n.hubEnabled && !n.hubLoggedIn
+        ? `<button class="btn btn-primary btn-sm" data-hub-reg-node="${esc(n.id)}">用 Key 注册</button>
+           <button class="btn btn-secondary btn-sm" data-hub-login-node="${esc(n.id)}">账密登录</button>
+           <button class="btn btn-ghost btn-sm" data-ssh-uninst-node="${esc(n.id)}">SSH 卸载</button>
+           <button class="btn btn-ghost btn-sm" data-del-node="${esc(n.id)}">移除记录</button>`
+        : `<button class="btn btn-primary btn-sm" data-open-node="${esc(n.id)}">进入管理</button>
+           <button class="btn btn-ghost btn-sm" data-del-node="${esc(n.id)}">移除记录</button>`;
+      return `
       <div class="card node-card ${state.selectedNodeId === n.id ? 'selected' : ''}" data-node-id="${esc(n.id)}">
         <div class="card-head">
           <div>
             <strong>${esc(n.name)}</strong>
             <div class="muted mono" style="font-size:12px">${esc(n.host)}:${n.bindPort}</div>
           </div>
-          <span class="badge ${n.hasSsh ? 'badge-info' : 'badge-subtle'}">${nodeVia(n)}</span>
+          <span class="badge ${nodeBadgeClass(n)}">${esc(nodeVia(n))}</span>
         </div>
         <div class="kv-grid">
-          <div class="kv-item"><span class="kv-label">Dashboard</span><span class="kv-value">:${n.dashboardPort} (${esc(n.dashboardUser)})</span></div>
+          ${mgmtLine}
           <div class="kv-item"><span class="kv-label">版本</span><span class="kv-value">${esc(n.frpVersion || '-')}</span></div>
           <div class="kv-item"><span class="kv-label">服务名</span><span class="kv-value">${esc(n.serviceName || 'frps')}</span></div>
           <div class="kv-item"><span class="kv-label">端口段</span><span class="kv-value">${esc(n.allowPorts || '不限制')}</span></div>
         </div>
-        <div class="actions">
-          <button class="btn btn-primary btn-sm" data-open-node="${esc(n.id)}">进入管理</button>
-          <button class="btn btn-ghost btn-sm" data-del-node="${esc(n.id)}">移除记录</button>
-        </div>
-      </div>
-    `).join('');
+        <div class="actions">${actionBtns}</div>
+      </div>`;
+    }).join('');
 
     $$('[data-open-node]', grid).forEach((b) =>
       b.addEventListener('click', (e) => { e.stopPropagation(); openNodeDetail(b.dataset.openNode); })
+    );
+    $$('[data-hub-reg-node]', grid).forEach((b) =>
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const n = state.nodes.find((x) => x.id === b.dataset.hubRegNode);
+        if (n) openHubRegisterModal({ nodeId: n.id, host: n.host, hubPort: n.hubPort || 7500, name: n.name, certFingerprint: n.hubCertFingerprint || '' });
+      })
+    );
+    $$('[data-hub-login-node]', grid).forEach((b) =>
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const n = state.nodes.find((x) => x.id === b.dataset.hubLoginNode);
+        if (n) openHubLoginModal({ nodeId: n.id, host: n.host, hubPort: n.hubPort || 7500, name: n.name, certFingerprint: n.hubCertFingerprint || '' });
+      })
+    );
+    $$('[data-ssh-uninst-node]', grid).forEach((b) =>
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const n = state.nodes.find((x) => x.id === b.dataset.sshUninstNode);
+        if (n) openSSHUninstallModal({ nodeId: n.id, host: n.host, sshPort: n.sshPort || 22, sshUser: n.sshUser || 'root', serviceName: n.serviceName || '' });
+      })
     );
     $$('.node-card', grid).forEach((c) =>
       c.addEventListener('click', () => openNodeDetail(c.dataset.nodeId))
@@ -349,6 +395,27 @@
     $$('[data-nd-tab]').forEach((t) => t.classList.toggle('active', t.dataset.ndTab === target));
     $$('#node-detail .tab-pane').forEach((p) => p.classList.toggle('hidden', p.id !== `nd-tab-${target}`));
     if (target === 'config' && state.selectedNodeId) loadNodeConfig();
+    if (target === 'hub-admin' && state.selectedNodeId) loadHubAdminTab();
+    if (target === 'hub-account' && state.selectedNodeId) renderHubAccountTab();
+  }
+
+  function applyNodeDetailVisibility(n) {
+    const isHub = !!n.hubEnabled;
+    const isLoggedIn = isHub && !!n.hubLoggedIn;
+    const isAdmin = !isHub || (isLoggedIn && n.hubRole === 'admin');
+
+    $('#nd-hub-sync').classList.toggle('hidden', !isLoggedIn);
+    $('#nd-hub-login-btn').classList.toggle('hidden', !isHub);
+    $('#nd-hub-register-btn').classList.toggle('hidden', !isHub);
+    $('#nd-creds').classList.toggle('hidden', isHub);
+    $('#nd-edit').classList.toggle('hidden', isHub);
+    $('#nd-ssh-uninstall').classList.toggle('hidden', !!n.local);
+
+    $('#nd-tab-btn-ops').classList.toggle('hidden', !isAdmin);
+    $('#nd-tab-btn-config').classList.toggle('hidden', !isAdmin);
+    $('#nd-tab-btn-hub-admin').classList.toggle('hidden', !(isLoggedIn && n.hubRole === 'admin'));
+    $('#nd-tab-btn-hub-account').classList.toggle('hidden', !isLoggedIn);
+    $('#nd-clear-offline').classList.toggle('hidden', !isAdmin);
   }
 
   async function openNodeDetail(id) {
@@ -372,18 +439,37 @@
       const ov = await api(`/api/v1/nodes/${encodeURIComponent(id)}/overview`);
       if (state.selectedNodeId !== id) return;
       const n = ov.node;
+      applyNodeDetailVisibility(n);
       $('#nd-title').textContent = n.name;
-      $('#nd-subtitle').textContent = `${n.host}:${n.bindPort}  ·  Dashboard ${n.dashboardUrl}  ·  ID: ${n.id}`;
+      if (n.hubEnabled) {
+        const who = n.hubLoggedIn ? `${n.hubUsername} (${n.hubRole === 'admin' ? '管理员' : '普通用户'})` : '尚未登录';
+        $('#nd-subtitle').textContent = `${n.host}:${n.bindPort}  ·  Hub ${n.hubUrl || ''}  ·  账号: ${who}  ·  ID: ${n.id}`;
+      } else {
+        $('#nd-subtitle').textContent = `${n.host}:${n.bindPort}  ·  Dashboard ${n.dashboardUrl}  ·  ID: ${n.id}`;
+      }
       $('#nd-ops-via').textContent = sshVia(n);
 
       const badge = $('#nd-status-badge');
       if (ov.online) {
         badge.className = 'badge badge-ok';
-        badge.textContent = `在线 · v${ov.serverInfo?.version || n.frpVersion || ''}`;
+        const roleTag = n.hubEnabled ? (n.hubRole === 'admin' ? ' · 管理员' : ' · 普通用户') : '';
+        badge.textContent = `在线 · v${ov.serverInfo?.version || n.frpVersion || ''}${roleTag}`;
+      } else if (n.hubEnabled && !n.hubLoggedIn) {
+        badge.className = 'badge badge-warn';
+        badge.textContent = '待注册 / 未登录';
+        $('#nd-alert').innerHTML = `
+          <div>此远程服务端尚未登录账号：请先使用首次部署返回的 <strong>Key</strong> 注册账号（首个账号为管理员），或直接输入已有账号密码登录。</div>
+          <div class="actions" style="margin-top:10px">
+            <button type="button" class="btn btn-primary btn-sm" id="nd-inline-reg">用 Key 注册账号</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="nd-inline-login">账号密码登录</button>
+          </div>`;
+        $('#nd-alert').classList.remove('hidden');
+        $('#nd-inline-reg').onclick = () => openHubRegisterModal({ nodeId: n.id, host: n.host, hubPort: n.hubPort || 7500, name: n.name, certFingerprint: n.hubCertFingerprint || '' });
+        $('#nd-inline-login').onclick = () => openHubLoginModal({ nodeId: n.id, host: n.host, hubPort: n.hubPort || 7500, name: n.name, certFingerprint: n.hubCertFingerprint || '' });
       } else {
         badge.className = 'badge badge-err';
-        badge.textContent = 'Dashboard 离线 / 不可达';
-        $('#nd-alert').textContent = ov.error || `无法访问 Dashboard API，请检查安全组端口，或${n.local ? '在本机' : '通过 SSH'}查看日志。`;
+        badge.textContent = n.hubEnabled ? 'Hub / frps 不可达' : 'Dashboard 离线 / 不可达';
+        $('#nd-alert').textContent = ov.error || `无法访问服务端接口，请检查安全组端口，或${n.local ? '在本机' : '通过 SSH'}查看日志。`;
         $('#nd-alert').classList.remove('hidden');
       }
 
@@ -551,9 +637,23 @@
     b.addEventListener('click', async () => {
       if (!state.selectedNodeId) return;
       const act = b.dataset.svcAct;
-      const local = !!selectedNode().local;
-      if (act === 'uninstall' && !confirm(`确定停止并彻底卸载${local ? '本机' : '远端服务器'}上的 frps 吗？`)) return;
-      $('#nd-ops-output').textContent = `正在${local ? '在本机' : '通过 SSH'}执行 ${act} ...`;
+      const n = selectedNode();
+      if (act === 'uninstall') {
+        if (n.hubEnabled || !n.local) {
+          // Forced SSH uninstall modal requiring explicit SSH credentials!
+          openSSHUninstallModal({
+            nodeId: n.id,
+            host: n.host,
+            sshPort: n.sshPort || 22,
+            sshUser: n.sshUser || 'root',
+            serviceName: n.serviceName || '',
+          });
+          return;
+        }
+        if (!confirm('确定停止并彻底卸载本机上的 frps 吗？')) return;
+      }
+      const via = n.hubEnabled ? '通过远程 Hub API' : (n.local ? '在本机' : '通过 SSH');
+      $('#nd-ops-output').textContent = `正在${via}执行 ${act} ...`;
       try {
         const res = await api(`/api/v1/nodes/${encodeURIComponent(state.selectedNodeId)}/service/${act}`, { method: 'POST' });
         $('#nd-ops-output').textContent = res.output || '(无输出)';
@@ -564,6 +664,168 @@
         toast(err.message, 'err');
       }
     });
+  });
+
+  // ---------- Hub Account & Admin Tabs ----------
+  let currentHubRegisterKey = '';
+
+  async function loadHubAdminTab() {
+    const id = state.selectedNodeId;
+    if (!id) return;
+    $('#nd-hub-rk-val').textContent = '读取中...';
+    const tbody = $('#nd-hub-users-tbody');
+    tbody.innerHTML = '<tr><td colspan="5" class="muted">加载中...</td></tr>';
+    try {
+      const [rkRes, users] = await Promise.all([
+        api(`/api/v1/nodes/${encodeURIComponent(id)}/hub/register-key`),
+        api(`/api/v1/nodes/${encodeURIComponent(id)}/hub/users`),
+      ]);
+      if (state.selectedNodeId !== id) return;
+      currentHubRegisterKey = rkRes.registerKey || '';
+      $('#nd-hub-rk-val').textContent = currentHubRegisterKey || '-';
+      renderHubUsersTable(users || []);
+    } catch (err) {
+      $('#nd-hub-rk-val').textContent = '读取失败: ' + err.message;
+      tbody.innerHTML = `<tr><td colspan="5" class="muted">${esc(err.message)}</td></tr>`;
+    }
+  }
+
+  function renderHubUsersTable(users) {
+    const tbody = $('#nd-hub-users-tbody');
+    const meName = selectedNode().hubUsername || '';
+    tbody.innerHTML = users.length ? users.map((u) => {
+      const isMe = u.username === meName;
+      const roleBadge = u.role === 'admin'
+        ? '<span class="badge badge-ok">管理员</span>'
+        : '<span class="badge badge-info">普通用户</span>';
+      const stBadge = u.disabled
+        ? '<span class="badge badge-err">已停用</span>'
+        : '<span class="badge badge-ok">正常</span>';
+      const created = u.createdAt ? new Date(u.createdAt).toLocaleString() : '-';
+      return `<tr>
+        <td class="mono">${esc(u.username)}${isMe ? ' <span class="badge badge-subtle">当前</span>' : ''}</td>
+        <td>${roleBadge}</td>
+        <td>${stBadge}</td>
+        <td class="mono muted">${esc(created)}</td>
+        <td>
+          <div class="actions">
+            ${u.role === 'admin'
+              ? `<button class="btn btn-ghost btn-xs" data-hu-role="user" data-hu-id="${esc(u.id)}">设为普通用户</button>`
+              : `<button class="btn btn-secondary btn-xs" data-hu-role="admin" data-hu-id="${esc(u.id)}">设为管理员</button>`}
+            ${u.disabled
+              ? `<button class="btn btn-secondary btn-xs" data-hu-dis="0" data-hu-id="${esc(u.id)}">启用</button>`
+              : `<button class="btn btn-ghost btn-xs" data-hu-dis="1" data-hu-id="${esc(u.id)}">停用</button>`}
+            ${!isMe ? `<button class="btn btn-danger btn-xs" data-hu-del="${esc(u.id)}" data-hu-name="${esc(u.username)}">删除</button>` : ''}
+          </div>
+        </td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="5" class="muted">暂无已注册账号</td></tr>';
+
+    $$('[data-hu-role]', tbody).forEach((b) => b.addEventListener('click', async () => {
+      try {
+        await api(`/api/v1/nodes/${encodeURIComponent(state.selectedNodeId)}/hub/users/${encodeURIComponent(b.dataset.huId)}`, {
+          method: 'PUT', body: { role: b.dataset.huRole },
+        });
+        toast('账号角色已更新', 'ok');
+        loadHubAdminTab();
+      } catch (err) { toast(err.message, 'err'); }
+    }));
+    $$('[data-hu-dis]', tbody).forEach((b) => b.addEventListener('click', async () => {
+      const disabled = b.dataset.huDis === '1';
+      try {
+        await api(`/api/v1/nodes/${encodeURIComponent(state.selectedNodeId)}/hub/users/${encodeURIComponent(b.dataset.huId)}`, {
+          method: 'PUT', body: { disabled },
+        });
+        toast(disabled ? '已停用该账号并阻断其连接' : '已重新启用该账号', 'ok');
+        loadHubAdminTab();
+      } catch (err) { toast(err.message, 'err'); }
+    }));
+    $$('[data-hu-del]', tbody).forEach((b) => b.addEventListener('click', async () => {
+      if (!confirm(`确定删除账号「${b.dataset.huName}」？该账号将立即失效。`)) return;
+      try {
+        await api(`/api/v1/nodes/${encodeURIComponent(state.selectedNodeId)}/hub/users/${encodeURIComponent(b.dataset.huDel)}`, { method: 'DELETE' });
+        toast('账号已删除', 'ok');
+        loadHubAdminTab();
+      } catch (err) { toast(err.message, 'err'); }
+    }));
+  }
+
+  $('#nd-hub-rk-copy').addEventListener('click', () => currentHubRegisterKey && copyText(currentHubRegisterKey));
+  $('#nd-hub-rk-rotate').addEventListener('click', async () => {
+    if (!state.selectedNodeId) return;
+    if (!confirm('确定生成新的注册 Key？旧 Key 将立即失效（不影响已注册的账号）。')) return;
+    try {
+      const res = await api(`/api/v1/nodes/${encodeURIComponent(state.selectedNodeId)}/hub/register-key/rotate`, { method: 'POST' });
+      currentHubRegisterKey = res.registerKey || '';
+      $('#nd-hub-rk-val').textContent = currentHubRegisterKey;
+      toast('已生成新的注册 Key', 'ok');
+    } catch (err) { toast(err.message, 'err'); }
+  });
+  $('#nd-hub-users-refresh').addEventListener('click', loadHubAdminTab);
+
+  function renderHubAccountTab() {
+    const n = selectedNode();
+    $('#nd-hub-account-info').innerHTML = `
+      <div class="kv-item"><span class="kv-label">当前账号</span><span class="kv-value">${esc(n.hubUsername || '-')}</span></div>
+      <div class="kv-item"><span class="kv-label">角色权限</span><span class="kv-value">${n.hubRole === 'admin' ? '管理员 (admin)' : '普通用户 (user)'}</span></div>
+      <div class="kv-item"><span class="kv-label">Hub 地址</span><span class="kv-value">${esc(n.hubUrl || '-')}</span></div>
+      <div class="kv-item"><span class="kv-label">FRPC 隧道前缀</span><span class="kv-value">${esc(n.frpcUser ? n.frpcUser + '.*' : '-')}</span></div>
+      <div class="kv-item"><span class="kv-label">TLS 指纹</span><span class="kv-value" style="font-size:11px;word-break:break-all">${esc(n.hubCertFingerprint || '-')}</span></div>
+    `;
+  }
+
+  $('#nd-hub-sync').addEventListener('click', async () => {
+    if (!state.selectedNodeId) return;
+    try {
+      await api(`/api/v1/nodes/${encodeURIComponent(state.selectedNodeId)}/hub/sync`, { method: 'POST' });
+      toast('已从远程 Hub 同步最新凭据与端口配置', 'ok');
+      await loadNodes();
+      openNodeDetail(state.selectedNodeId);
+    } catch (err) { toast(err.message, 'err'); }
+  });
+  $('#nd-hub-login-btn').addEventListener('click', () => {
+    const n = selectedNode();
+    openHubLoginModal({ nodeId: n.id, host: n.host, hubPort: n.hubPort || 7500, name: n.name, certFingerprint: n.hubCertFingerprint || '' });
+  });
+  $('#nd-hub-register-btn').addEventListener('click', () => {
+    const n = selectedNode();
+    openHubRegisterModal({ nodeId: n.id, host: n.host, hubPort: n.hubPort || 7500, name: n.name, certFingerprint: n.hubCertFingerprint || '' });
+  });
+  $('#nd-ssh-uninstall').addEventListener('click', () => {
+    const n = selectedNode();
+    openSSHUninstallModal({ nodeId: n.id, host: n.host, sshPort: n.sshPort || 22, sshUser: n.sshUser || 'root', serviceName: n.serviceName || '' });
+  });
+  $('#nd-hub-rotate-frpc').addEventListener('click', async () => {
+    if (!state.selectedNodeId) return;
+    if (!confirm('重置个人 FRPC Token 后，本机客户端将自动热更新，其他使用旧 Token 的设备需重新同步。继续？')) return;
+    try {
+      await api(`/api/v1/nodes/${encodeURIComponent(state.selectedNodeId)}/hub/frpc-token/rotate`, { method: 'POST' });
+      toast('个人 FRPC Token 已重置并同步到本机客户端', 'ok');
+      await Promise.all([loadNodes(), loadClients()]);
+    } catch (err) { toast(err.message, 'err'); }
+  });
+  $('#nd-hub-logout').addEventListener('click', async () => {
+    if (!state.selectedNodeId) return;
+    if (!confirm('确定退出此远程服务端账号吗？')) return;
+    try {
+      await api(`/api/v1/nodes/${encodeURIComponent(state.selectedNodeId)}/hub/logout`, { method: 'POST' });
+      toast('已退出当前远程服务端账号', 'ok');
+      await loadNodes();
+      openNodeDetail(state.selectedNodeId);
+    } catch (err) { toast(err.message, 'err'); }
+  });
+  $('#nd-hub-pass-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!state.selectedNodeId) return;
+    const fd = new FormData(e.target);
+    try {
+      await api(`/api/v1/nodes/${encodeURIComponent(state.selectedNodeId)}/hub/password`, {
+        method: 'POST',
+        body: { oldPassword: fd.get('oldPassword'), newPassword: fd.get('newPassword') },
+      });
+      e.target.reset();
+      toast('远程服务端账号密码已更新（其他电脑的旧登录态已吊销）', 'ok');
+    } catch (err) { toast(err.message, 'err'); }
   });
 
   $('#nd-fetch-logs').addEventListener('click', async () => {
@@ -616,7 +878,194 @@
     } catch (err) { toast(err.message, 'err'); }
   });
 
-  // Login Existing Node Modal
+  // ---------- Hub Register / Login / Forced SSH Uninstall Modals ----------
+  function openHubRegisterModal(prefill = {}) {
+    const f = $('#hub-register-form');
+    f.reset();
+    f.elements.nodeId.value = prefill.nodeId || '';
+    f.elements.host.value = prefill.host || '';
+    f.elements.hubPort.value = prefill.hubPort || 7500;
+    f.elements.name.value = prefill.name || '';
+    f.elements.registerKey.value = prefill.registerKey || '';
+    f.elements.certFingerprint.value = prefill.certFingerprint || '';
+    openModal('#modal-hub-register');
+  }
+
+  function openHubLoginModal(prefill = {}) {
+    const f = $('#hub-login-form');
+    f.reset();
+    f.elements.nodeId.value = prefill.nodeId || '';
+    f.elements.host.value = prefill.host || '';
+    f.elements.hubPort.value = prefill.hubPort || 7500;
+    f.elements.name.value = prefill.name || '';
+    f.elements.certFingerprint.value = prefill.certFingerprint || '';
+    openModal('#modal-hub-login');
+  }
+
+  function openSSHUninstallModal(prefill = {}) {
+    const f = $('#ssh-uninstall-form');
+    f.reset();
+    f.elements.nodeId.value = prefill.nodeId || '';
+    f.elements.host.value = prefill.host || '';
+    f.elements.sshPort.value = prefill.sshPort || 22;
+    f.elements.sshUser.value = prefill.sshUser || 'root';
+    f.elements.serviceName.value = prefill.serviceName || '';
+    $('#ssh-uninstall-log-wrap').classList.add('hidden');
+    $('#ssh-uninstall-log').textContent = '';
+    $('#btn-ssh-uninstall-submit').disabled = false;
+    openModal('#modal-ssh-uninstall');
+  }
+
+  $('#btn-open-hub-register')?.addEventListener('click', () => openHubRegisterModal());
+  $('#btn-open-hub-register-empty')?.addEventListener('click', () => openHubRegisterModal());
+  $('#btn-open-hub-login')?.addEventListener('click', () => openHubLoginModal());
+  $('#btn-open-hub-login-empty')?.addEventListener('click', () => openHubLoginModal());
+  $('#btn-open-ssh-uninstall')?.addEventListener('click', () => openSSHUninstallModal());
+  $('#btn-switch-legacy-login')?.addEventListener('click', () => { closeModals(); openLoginModal(); });
+
+  $('#hub-register-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const pass = fd.get('password');
+    if (pass !== fd.get('passwordConfirm')) {
+      toast('两次输入的密码不一致', 'err');
+      return;
+    }
+    try {
+      const res = await api('/api/v1/hub/register', {
+        method: 'POST',
+        body: {
+          nodeId: fd.get('nodeId').trim(),
+          host: fd.get('host').trim(),
+          hubPort: Number(fd.get('hubPort')) || 7500,
+          name: fd.get('name').trim(),
+          registerKey: fd.get('registerKey').trim(),
+          username: fd.get('username').trim(),
+          password: pass,
+          certFingerprint: fd.get('certFingerprint').trim(),
+        },
+      });
+      closeModals();
+      const roleLabel = res.user.role === 'admin' ? '管理员' : '普通用户';
+      toast(`账号 ${res.user.username} 注册并登录成功（角色：${roleLabel}）`, 'ok');
+      await loadNodes();
+      switchView('nodes');
+      openNodeDetail(res.node.id);
+    } catch (err) { toast(err.message, 'err'); }
+  });
+
+  $('#hub-login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      const res = await api('/api/v1/hub/login', {
+        method: 'POST',
+        body: {
+          nodeId: fd.get('nodeId').trim(),
+          host: fd.get('host').trim(),
+          hubPort: Number(fd.get('hubPort')) || 7500,
+          name: fd.get('name').trim(),
+          username: fd.get('username').trim(),
+          password: fd.get('password'),
+          certFingerprint: fd.get('certFingerprint').trim(),
+        },
+      });
+      closeModals();
+      const roleLabel = res.user.role === 'admin' ? '管理员' : '普通用户';
+      toast(`已登录 ${res.node.name}（${res.user.username} · ${roleLabel}）`, 'ok');
+      await loadNodes();
+      switchView('nodes');
+      openNodeDetail(res.node.id);
+    } catch (err) { toast(err.message, 'err'); }
+  });
+
+  $('#ssh-uninstall-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const host = fd.get('host').trim();
+    if (!confirm(`确认通过 SSH 彻底停止并卸载回收远程服务器 ${host} 上的 frps 与 frpdeck-hub 吗？此操作将删除远端服务与数据！`)) return;
+
+    const body = {
+      nodeId: fd.get('nodeId').trim(),
+      host,
+      sshPort: Number(fd.get('sshPort')) || 22,
+      sshUser: fd.get('sshUser').trim() || 'root',
+      sshPassword: fd.get('sshPassword'),
+      sudoPassword: fd.get('sudoPassword'),
+      sshKey: fd.get('sshKey').trim(),
+      sshKeyPass: fd.get('sshKeyPass'),
+      sshInsecure: fd.get('sshInsecure') === 'on',
+      serviceName: fd.get('serviceName').trim(),
+      async: true,
+    };
+
+    const wrap = $('#ssh-uninstall-log-wrap');
+    const logEl = $('#ssh-uninstall-log');
+    const badge = $('#ssh-uninstall-badge');
+    const btn = $('#btn-ssh-uninstall-submit');
+    wrap.classList.remove('hidden');
+    logEl.textContent = '';
+    badge.className = 'badge badge-info';
+    badge.textContent = '卸载中...';
+    btn.disabled = true;
+
+    try {
+      const { jobId } = await api('/api/v1/deploy/uninstall', { method: 'POST', body });
+      let finished = false;
+      const done = (d) => {
+        if (finished) return;
+        finished = true;
+        btn.disabled = false;
+        if (d.status === 'success') {
+          badge.className = 'badge badge-ok';
+          badge.textContent = '卸载回收完成';
+          toast(`远程服务器 ${host} 已卸载回收`, 'ok');
+          if (body.nodeId && state.selectedNodeId === body.nodeId) {
+            state.selectedNodeId = null;
+            $('#node-detail').classList.add('hidden');
+          }
+          loadNodes();
+        } else {
+          badge.className = 'badge badge-err';
+          badge.textContent = '卸载失败';
+          logEl.textContent += '\n[ERROR] ' + (d.error || '未知错误') + '\n';
+          logEl.scrollTop = logEl.scrollHeight;
+          toast('卸载失败: ' + (d.error || ''), 'err');
+        }
+      };
+
+      const poll = async () => {
+        while (!finished) {
+          await new Promise((r) => setTimeout(r, 1000));
+          if (finished) return;
+          try {
+            const job = await api(`/api/v1/deploy/jobs/${encodeURIComponent(jobId)}`);
+            if (Array.isArray(job.logs) && job.logs.length) {
+              logEl.textContent = job.logs.join('\n') + '\n';
+              logEl.scrollTop = logEl.scrollHeight;
+            }
+            if (job.status !== 'running') { done(job); return; }
+          } catch (pe) { done({ status: 'failed', error: pe.message }); return; }
+        }
+      };
+
+      const es = new EventSource(`/api/v1/deploy/jobs/${encodeURIComponent(jobId)}/stream`);
+      es.addEventListener('log', (ev) => {
+        const d = JSON.parse(ev.data);
+        logEl.textContent += d.line + '\n';
+        logEl.scrollTop = logEl.scrollHeight;
+      });
+      es.addEventListener('done', (ev) => { es.close(); done(JSON.parse(ev.data)); });
+      es.onerror = () => { es.close(); if (!finished) poll(); };
+    } catch (err) {
+      btn.disabled = false;
+      badge.className = 'badge badge-err';
+      badge.textContent = '提交失败';
+      toast(err.message, 'err');
+    }
+  });
+
+  // Login Existing Node Modal (Legacy Dashboard)
   // The frps to adopt is either on a remote host or on this machine; the host
   // is optional for this machine.
   const applyLoginTarget = () => {
@@ -629,8 +1078,8 @@
   };
   $('#login-local').addEventListener('change', applyLoginTarget);
   const openLoginModal = () => { $('#login-node-form').reset(); applyLoginTarget(); openModal('#modal-login-node'); };
-  $('#btn-open-login-node').addEventListener('click', openLoginModal);
-  $('#btn-open-login-node-empty').addEventListener('click', openLoginModal);
+  $('#btn-open-login-node')?.addEventListener('click', openLoginModal);
+  $('#btn-open-login-node-empty')?.addEventListener('click', openLoginModal);
 
   $('#login-node-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -664,6 +1113,8 @@
   // ---------- Deploy Server ----------
   function readDeployForm() {
     const fd = new FormData($('#deploy-form'));
+    const local = fd.get('target') === 'local';
+    const mgmtPort = Number(fd.get('dashboardPort')) || 7500;
     return {
       name: fd.get('name').trim(),
       host: fd.get('host').trim(),
@@ -676,7 +1127,8 @@
       sshInsecure: fd.get('sshInsecure') === 'on',
       saveSsh: fd.get('saveSsh') === 'on',
       bindPort: Number(fd.get('bindPort')) || 7000,
-      dashboardPort: Number(fd.get('dashboardPort')) || 7500,
+      dashboardPort: mgmtPort,
+      hubPort: mgmtPort,
       dashboardUser: fd.get('dashboardUser').trim() || 'admin',
       dashboardPassword: fd.get('dashboardPassword').trim(),
       token: fd.get('token').trim(),
@@ -687,9 +1139,10 @@
       frpVersion: fd.get('frpVersion').trim(),
       openFirewall: fd.get('openFirewall') === 'on',
       tlsOnly: fd.get('tlsOnly') === 'on',
-      force: fd.get('force') === 'on',
-      // Two kinds of target share the form: a remote host over SSH, or this machine.
-      local: fd.get('target') === 'local',
+      force: local && fd.get('force') === 'on',
+      enableHub: !local,
+      noRedeploy: !local,
+      local,
     };
   }
 
@@ -699,36 +1152,50 @@
   function applyDeployTarget() {
     const local = readDeployForm().local;
     $$('#deploy-form .ssh-only').forEach((el) => el.classList.toggle('hidden', local));
+    $$('#deploy-form .legacy-only').forEach((el) => el.classList.toggle('hidden', !local));
     $$('#deploy-target-switch .target-option').forEach((o) =>
       o.classList.toggle('selected', o.querySelector('input').checked));
+    $('#deploy-form input[name="saveSsh"]').checked = local;
     $('#deploy-host').required = !local;
     $('#deploy-host').placeholder = local ? '留空用 127.0.0.1；也可填本机对外地址' : '例如：1.2.3.4';
     $('#deploy-host-label').textContent = local ? '本机对外地址（可选）' : '服务器 IP / 域名 *';
+    $('#deploy-mgmt-port-label').textContent = local ? 'Dashboard 端口' : 'Hub 管理端口 (HTTPS)';
     $('#deploy-sudo-label').textContent = local ? 'Sudo 密码（frpdeck 以 root 运行或有免密 sudo 时留空）' : 'Sudo 密码（非 root 且非免密时）';
     $('#deploy-sudo').placeholder = local ? '留空则尝试免密 sudo' : '留空则默认同 SSH 密码';
-    $('#deploy-save-label').textContent = local ? '加密保存 sudo 密码（用于后续运维）' : '加密保存 SSH 凭证（用于后续远程运维）';
-    $('#btn-test-ssh').textContent = local ? '探查本机' : '测试连接并探查';
-    $('#btn-deploy-submit').textContent = local ? '一键部署到本机' : '一键部署到服务器';
+    $('#deploy-save-label').textContent = local ? '加密保存 sudo 密码（用于后续运维）' : '可选：加密保存 SSH 凭证（Hub 运维无需 SSH，卸载时仍需重新输入）';
+    $('#btn-test-ssh').textContent = local ? '探查本机' : '测试连接并探查是否已部署';
+    $('#btn-deploy-submit').textContent = local ? '一键部署到本机' : '一键部署远程服务端';
     $('#deploy-target-hint').textContent = local
-      ? '不经过 SSH，直接安装到 frpdeck 所在的这台机器。需要 root 权限（frpdeck 以 root 运行，或提供 sudo 密码 / 免密 sudo）。'
-      : '通过 SSH 连接远程 Linux 服务器完成部署。';
+      ? '不经过 SSH，直接安装到 frpdeck 所在的这台 Linux 机器。需要 root 权限。'
+      : '通过 SSH 部署 frps + frpdeck-hub 控制面：先探查是否已部署（不可重复部署），首次部署后返回可复用注册 Key。';
     $('#deploy-scan-card').classList.add('hidden');
   }
   $$('#deploy-form input[name="target"]').forEach((r) => r.addEventListener('change', applyDeployTarget));
   applyDeployTarget();
 
   // ---------- pre-deploy probe: what the target already runs ----------
-  // showScan renders one read-only scan of the target. Conflicts come first: they
-  // are what the operator has to act on. allowForce offers the takeover, which
-  // only exists for conflicts --force can resolve.
   function showScan(scan, { allowForce = false } = {}) {
     const conflicts = scan.conflicts || [];
     const hard = conflicts.filter((c) => c.hard).length;
     const where = scan.local ? '本机' : '目标机';
     const card = $('#deploy-scan-card');
     const badge = $('#deploy-scan-badge');
-    let badgeCls = 'badge badge-ok', badgeText = '未发现 frps', head;
-    if (conflicts.length) {
+    let badgeCls = 'badge badge-ok', badgeText = '未部署，可安装', head;
+    const actions = [];
+
+    if (scan.alreadyDeployed) {
+      badgeCls = 'badge badge-err';
+      badgeText = '已部署 · 不可重复部署';
+      head = `<div class="alert alert-error">
+        <div><strong>${where}已经部署了 frps / frpdeck 服务端，不可重复部署（未修改任何文件）</strong></div>
+        <ul style="margin:6px 0 0;padding-left:18px">${conflicts.map((c) => `<li>${esc(c.message)}</li>`).join('')}</ul>
+        <div class="muted" style="margin-top:8px;font-size:12px">如需接入管理请使用注册 Key 注册或用账号密码登录；如需重装请先通过 SSH 卸载回收旧部署。</div>
+      </div>`;
+      const df = readDeployForm();
+      actions.push(`<button type="button" id="btn-scan-hub-login" class="btn btn-primary btn-sm">账号密码登录此服务器</button>`);
+      actions.push(`<button type="button" id="btn-scan-hub-reg" class="btn btn-secondary btn-sm">用 Key 注册账号</button>`);
+      actions.push(`<button type="button" id="btn-scan-ssh-uninst" class="btn btn-danger btn-sm">前往 SSH 卸载回收</button>`);
+    } else if (conflicts.length) {
       badgeCls = hard ? 'badge badge-err' : 'badge badge-warn';
       badgeText = hard ? `${conflicts.length} 项冲突，${hard} 项无法覆盖` : `${conflicts.length} 项冲突`;
       head = `<div class="alert alert-${hard ? 'error' : 'warn'}">
@@ -736,6 +1203,9 @@
         <ul style="margin:6px 0 0;padding-left:18px">${conflicts.map((c) => `<li>${esc(c.message)}</li>`).join('')}</ul>
         ${hard ? `<div class="muted" style="margin-top:8px;font-size:12px">被其他程序占用的端口不能强制覆盖：请更换端口，或先在${where}停止占用端口的程序。</div>` : ''}
       </div>`;
+      if (allowForce && !hard) {
+        actions.push('<button type="button" id="btn-force-deploy" class="btn btn-danger btn-sm">仍然覆盖部署</button>');
+      }
     } else if (scan.inPlace) {
       badgeCls = 'badge badge-info'; badgeText = '本工具部署，将就地更新';
       head = '<div class="alert alert-ok">这是本工具部署过的服务，本次部署会就地更新它。</div>';
@@ -743,14 +1213,10 @@
       badgeCls = 'badge badge-info'; badgeText = '已有 frps，不冲突';
       head = `<div class="alert alert-ok">${where}已有 frps，但与本次部署的服务名、端口、安装目录都不冲突，可以继续。</div>`;
     } else {
-      head = `<div class="alert alert-ok">${where}上没有已有的 frps 服务端，可以直接部署。</div>`;
+      head = `<div class="alert alert-ok">${where}尚未部署 frps / frpdeck-hub，可以直接部署。</div>`;
     }
     const notes = (scan.summary || []).filter((line) => line !== '未发现已有的 frps 服务端');
     const warnings = (scan.warnings || []).map((w) => `<div>· ${esc(w)}</div>`).join('');
-    const actions = [];
-    if (allowForce && conflicts.length && !hard) {
-      actions.push('<button type="button" id="btn-force-deploy" class="btn btn-danger btn-sm">仍然覆盖部署</button>');
-    }
     badge.className = badgeCls;
     badge.textContent = badgeText;
     $('#deploy-scan-body').innerHTML = `
@@ -758,9 +1224,15 @@
       ${notes.length ? `<div class="mono" style="white-space:pre-wrap;font-size:12px;line-height:1.7">${esc(notes.join('\n'))}</div>` : ''}
       ${warnings ? `<div class="alert alert-warn" style="margin-top:12px">${warnings}</div>` : ''}
       <div class="muted" style="font-size:12px;margin-top:10px">${esc(scan.methods || '')}</div>
-      ${actions.length ? `<div class="actions" style="margin-top:12px;align-items:flex-start;gap:12px">${actions.join('')}
-        <span class="muted" style="font-size:12px">覆盖部署：与本次部署冲突的旧 frps 会被停用，被替换的文件先备份到安装目录下的 backup-&lt;时间&gt;/。想改为管理已有的 frps，请用「纳管已有服务端」。</span></div>` : ''}
+      ${actions.length ? `<div class="actions" style="margin-top:12px;flex-wrap:wrap;gap:8px">${actions.join('')}</div>` : ''}
     `;
+    const df = readDeployForm();
+    const bLogin = $('#btn-scan-hub-login');
+    if (bLogin) bLogin.onclick = () => openHubLoginModal({ host: df.host, hubPort: df.hubPort || 7500, name: df.name });
+    const bReg = $('#btn-scan-hub-reg');
+    if (bReg) bReg.onclick = () => openHubRegisterModal({ host: df.host, hubPort: df.hubPort || 7500, name: df.name });
+    const bUninst = $('#btn-scan-ssh-uninst');
+    if (bUninst) bUninst.onclick = () => openSSHUninstallModal({ host: df.host, sshPort: df.sshPort || 22, sshUser: df.sshUser || 'root' });
     card.classList.remove('hidden');
   }
 
@@ -901,6 +1373,44 @@
 
   function renderDeployResult(r) {
     $('#deploy-result-card').classList.remove('hidden');
+    if (r.hubEnabled) {
+      $('#deploy-result-body').innerHTML = `
+        <div class="alert ${r.healthOk ? 'alert-ok' : 'alert-warn'}">${esc(r.healthNote || '')}</div>
+        <div class="register-key-box">
+          <div class="rk-label">首次部署返回的注册 Key（请妥善保存！首个注册账号为管理员，后续可反复用此 Key 注册普通用户）</div>
+          <div class="rk-row">
+            <div class="rk-value">${esc(r.registerKey || '(已脱敏，注册管理员后可在账号管理页查看)')}</div>
+            ${r.registerKey ? '<button type="button" class="btn btn-secondary btn-sm" id="btn-copy-deploy-rk">复制 Key</button>' : ''}
+          </div>
+        </div>
+        <div class="kv-grid">
+          <div class="kv-item"><span class="kv-label">服务器地址</span><span class="kv-value">${esc(r.host)}:${r.bindPort}</span></div>
+          <div class="kv-item"><span class="kv-label">Hub 管理地址</span><span class="kv-value">${esc(r.hubUrl || '')}</span></div>
+          <div class="kv-item"><span class="kv-label">FRP 版本</span><span class="kv-value">v${esc(r.frpVersion)}</span></div>
+          <div class="kv-item"><span class="kv-label">服务名称</span><span class="kv-value">${esc(r.serviceName)} / ${esc(r.hubServiceName || '')}</span></div>
+          <div class="kv-item"><span class="kv-label">TLS 证书指纹</span><span class="kv-value" style="font-size:11px;word-break:break-all">${esc(r.hubCertFingerprint || '-')}</span></div>
+          <div class="kv-item"><span class="kv-label">配置文件</span><span class="kv-value">${esc(r.configPath)}</span></div>
+        </div>
+        <div class="muted" style="font-size:12px;margin-bottom:12px">安全组需放行端口：${esc((r.portsToOpen || []).join(' · '))}</div>
+        <div class="actions">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-register-from-deploy">立即使用此 Key 注册管理员账号</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-goto-deployed-node">前往节点列表</button>
+        </div>
+      `;
+      const cpBtn = $('#btn-copy-deploy-rk');
+      if (cpBtn) cpBtn.onclick = () => copyText(r.registerKey);
+      $('#btn-register-from-deploy').onclick = () => openHubRegisterModal({
+        nodeId: r.nodeId,
+        host: r.host,
+        hubPort: r.hubPort || 7500,
+        name: r.name,
+        registerKey: r.registerKey || '',
+        certFingerprint: r.hubCertFingerprint || '',
+      });
+      $('#btn-goto-deployed-node').onclick = () => { switchView('nodes'); openNodeDetail(r.nodeId); };
+      return;
+    }
+
     const scanNotes = [];
     if (r.forced) {
       scanNotes.push(`<div class="alert alert-warn">已覆盖部署：与本次部署冲突的旧 frps 已停用，被替换的文件备份在 ${esc(r.backupDir || '安装目录下的 backup-<时间>/')}。</div>`);
@@ -933,6 +1443,18 @@
   $('#btn-copy-deploy-result').addEventListener('click', () => {
     const r = state.lastDeployResult;
     if (!r) return;
+    if (r.hubEnabled) {
+      copyText([
+        `节点名称: ${r.name}`,
+        `服务端地址: ${r.host}:${r.bindPort}`,
+        `Hub 地址: ${r.hubUrl}`,
+        `注册 Key: ${r.registerKey}`,
+        `TLS 指纹: ${r.hubCertFingerprint}`,
+        `FRP 版本: v${r.frpVersion}`,
+        `需放行端口: ${(r.portsToOpen || []).join(', ')}`,
+      ].join('\n'));
+      return;
+    }
     copyText([
       `节点名称: ${r.name}`,
       `服务端地址: ${r.host}:${r.bindPort}`,
@@ -970,6 +1492,7 @@
           <div>
             <div class="row-gap">
               <strong>${esc(c.name)}</strong>
+              ${c.user ? `<span class="badge badge-info">Hub 账号: ${esc(c.user)}</span>` : ''}
               <span class="badge ${running ? 'badge-ok' : 'badge-subtle'}">内置客户端: ${running ? '运行中 (PID ' + c.builtin.pid + ')' : '未启动'}</span>
               ${localInstalled ? `<span class="badge ${localActive ? 'badge-info' : 'badge-warn'}">本机 systemd (${esc(c.localService.mode)}): ${esc(c.localService.activeState || 'installed')}</span>` : ''}
             </div>
@@ -1198,7 +1721,12 @@
     form.reset();
     const sel = $('#cf-node-select');
     sel.innerHTML = `<option value="">（手动填写服务端信息）</option>` +
-      state.nodes.map((n) => `<option value="${esc(n.id)}">${esc(n.name)} (${esc(n.host)}:${n.bindPort})</option>`).join('');
+      state.nodes.map((n) => {
+        const tag = n.hubEnabled
+          ? (n.hubLoggedIn ? ` · Hub账号: ${n.hubUsername}` : ' · 未登录')
+          : '';
+        return `<option value="${esc(n.id)}">${esc(n.name)} (${esc(n.host)}:${n.bindPort}${esc(tag)})</option>`;
+      }).join('');
     if (preselectNodeId) {
       sel.value = preselectNodeId;
       applySelectedNodeDefaults(preselectNodeId);

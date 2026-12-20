@@ -38,7 +38,7 @@
           <span class="brand-dot"></span>
           <span>frpdeck</span>
         </div>
-        <span class="badge badge-subtle">Linux</span>
+        <span class="badge badge-subtle">Linux · Win</span>
       </div>
       <nav class="nav">
         <button class="nav-item active" data-view="nodes">
@@ -69,20 +69,24 @@
         <div class="view-head">
           <div>
             <h1>FRP 服务端管理</h1>
-            <p class="muted">账号登录管理已部署或手动纳管的 frps 节点，查看实时隧道、流量、日志与远程配置。</p>
+            <p class="muted">部署远程 frps、使用首次部署 Key 注册账号，或通过账号密码登录多台远程 frps 接入穿透与管理。</p>
           </div>
           <div class="actions">
-            <button id="btn-open-login-node" class="btn btn-secondary">账号登录已有服务端</button>
-            <button class="btn btn-primary" data-jump="deploy">+ 部署服务端</button>
+            <button id="btn-open-hub-register" class="btn btn-secondary">用 Key 注册账号</button>
+            <button id="btn-open-hub-login" class="btn btn-secondary">账号密码登录服务端</button>
+            <button id="btn-open-ssh-uninstall" class="btn btn-danger">SSH 卸载回收</button>
+            <button class="btn btn-primary" data-jump="deploy">+ 部署远程服务端</button>
           </div>
         </div>
 
         <div id="nodes-empty" class="empty-state hidden">
-          <h3>还没有纳管的 FRP 服务端</h3>
-          <p class="muted">可以填入公网机器的 SSH 信息一键部署 frps，也可以直接部署到本机；已有 frps 可用 Dashboard 账号登录纳管。</p>
+          <h3>还没有接入的 FRP 服务端</h3>
+          <p class="muted">首次使用可填写 SSH 信息一键部署远程 frps 获取注册 Key；已部署过则可直接用 Key 注册账号或凭账号密码登录接入。</p>
           <div class="actions">
-            <button class="btn btn-primary" data-jump="deploy">部署服务端</button>
-            <button id="btn-open-login-node-empty" class="btn btn-secondary">账号登录已有服务端</button>
+            <button class="btn btn-primary" data-jump="deploy">SSH 部署远程服务端</button>
+            <button id="btn-open-hub-register-empty" class="btn btn-secondary">用 Key 注册账号</button>
+            <button id="btn-open-hub-login-empty" class="btn btn-secondary">账号密码登录</button>
+            <button id="btn-open-login-node-empty" class="btn btn-ghost">传统 Dashboard 直连</button>
           </div>
         </div>
 
@@ -100,10 +104,14 @@
             </div>
             <div class="actions">
               <button id="nd-refresh" class="btn btn-secondary btn-sm">刷新</button>
+              <button id="nd-hub-sync" class="btn btn-secondary btn-sm hidden">同步凭据</button>
+              <button id="nd-hub-login-btn" class="btn btn-primary btn-sm hidden">登录/切换账号</button>
+              <button id="nd-hub-register-btn" class="btn btn-secondary btn-sm hidden">用 Key 注册</button>
               <button id="nd-edit" class="btn btn-secondary btn-sm">编辑节点</button>
               <button id="nd-probe" class="btn btn-secondary btn-sm">网络诊断</button>
               <button id="nd-creds" class="btn btn-secondary btn-sm">连接凭证</button>
               <button id="nd-create-client" class="btn btn-primary btn-sm">基于此节点建客户端</button>
+              <button id="nd-ssh-uninstall" class="btn btn-danger btn-sm">SSH 卸载回收</button>
               <button id="nd-close" class="btn btn-ghost btn-sm">关闭</button>
             </div>
           </div>
@@ -115,8 +123,10 @@
           <div class="tabs">
             <button class="tab active" data-nd-tab="proxies">在线隧道</button>
             <button class="tab" data-nd-tab="clients">已连客户端</button>
-            <button class="tab" data-nd-tab="ops">运维与日志</button>
-            <button class="tab" data-nd-tab="config">编辑 frps.toml</button>
+            <button class="tab" data-nd-tab="ops" id="nd-tab-btn-ops">运维与日志</button>
+            <button class="tab" data-nd-tab="config" id="nd-tab-btn-config">编辑 frps.toml</button>
+            <button class="tab hidden" data-nd-tab="hub-admin" id="nd-tab-btn-hub-admin">账号与 Key 管理</button>
+            <button class="tab hidden" data-nd-tab="hub-account" id="nd-tab-btn-hub-account">我的账号</button>
           </div>
 
           <div id="nd-tab-proxies" class="tab-pane">
@@ -172,6 +182,56 @@
               </div>
             </div>
             <textarea id="nd-cfg-editor" class="code-editor" rows="16" spellcheck="false"></textarea>
+          </div>
+
+          <div id="nd-tab-hub-admin" class="tab-pane hidden">
+            <div class="register-key-box">
+              <div class="rk-label">可复用注册 Key（首个注册账号为管理员，后续使用此 Key 注册的账号为普通用户）</div>
+              <div class="rk-row">
+                <div id="nd-hub-rk-val" class="rk-value">加载中...</div>
+                <div class="actions">
+                  <button id="nd-hub-rk-copy" class="btn btn-secondary btn-sm">复制 Key</button>
+                  <button id="nd-hub-rk-rotate" class="btn btn-danger btn-sm">重置新 Key</button>
+                </div>
+              </div>
+            </div>
+            <div class="toolbar">
+              <span class="muted">已注册账号管理（停用账号后将立即吊销其登录态并阻断其 FRPC 重连）</span>
+              <button id="nd-hub-users-refresh" class="btn btn-secondary btn-sm">刷新列表</button>
+            </div>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr><th>用户名</th><th>角色</th><th>状态</th><th>创建时间</th><th>操作</th></tr>
+                </thead>
+                <tbody id="nd-hub-users-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="nd-tab-hub-account" class="tab-pane hidden">
+            <div class="account-card-grid">
+              <div class="card">
+                <h3>当前登录信息</h3>
+                <div id="nd-hub-account-info" class="kv-grid"></div>
+                <div class="actions mt-20">
+                  <button id="nd-hub-rotate-frpc" class="btn btn-secondary btn-sm">重置个人 FRPC Token</button>
+                  <button id="nd-hub-logout" class="btn btn-danger btn-sm">退出当前账号</button>
+                </div>
+              </div>
+              <form id="nd-hub-pass-form" class="card form-card">
+                <h3>修改此远程服务端账号密码</h3>
+                <label class="field">
+                  <span>原密码</span>
+                  <input name="oldPassword" type="password" required>
+                </label>
+                <label class="field">
+                  <span>新密码（至少 6 位）</span>
+                  <input name="newPassword" type="password" required minlength="6">
+                </label>
+                <button class="btn btn-primary btn-sm" type="submit">更新账号密码</button>
+              </form>
+            </div>
           </div>
         </div>
       </section>
@@ -249,19 +309,19 @@
                 <input name="bindPort" type="number" value="7000">
               </label>
               <label class="field">
-                <span>Dashboard 端口</span>
+                <span id="deploy-mgmt-port-label">Hub 管理端口 (HTTPS)</span>
                 <input name="dashboardPort" type="number" value="7500">
               </label>
-              <label class="field">
+              <label class="field legacy-only hidden">
                 <span>Dashboard 账号</span>
                 <input name="dashboardUser" value="admin">
               </label>
-              <label class="field">
-                <span>Dashboard 密码（留空自动生成；已有节点则沿用）</span>
+              <label class="field legacy-only hidden">
+                <span>Dashboard 密码（留空自动生成）</span>
                 <input name="dashboardPassword" placeholder="自动生成高强度密码">
               </label>
               <label class="field">
-                <span>认证 Token（留空自动生成；已有节点则沿用）</span>
+                <span>认证 Token（留空自动生成）</span>
                 <input name="token" placeholder="自动生成高强度 Token">
               </label>
               <label class="field">
@@ -289,12 +349,11 @@
               <label class="checkbox"><input name="openFirewall" type="checkbox" checked> 自动放行 ufw/firewalld 端口</label>
               <label class="checkbox"><input name="tlsOnly" type="checkbox"> 强制仅允许 TLS 连接</label>
             </div>
-            <div class="row-gap">
+            <div class="row-gap legacy-only hidden">
               <label class="checkbox"><input id="deploy-force" name="force" type="checkbox"> 发现已有的 frps 时仍然部署（备份并停用冲突的旧 frps）</label>
             </div>
-            <div class="muted" style="font-size:12px;margin-top:8px">
-              部署前会先<b>只读探查</b>目标机器（进程、监听端口、systemd 服务、容器、软件包、文件、其他自启项、Dashboard 指纹），远程与本机用同一套探查。
-              发现已有的 frps 或端口被占用时默认中止；勾选后才会备份并停用与之冲突的旧 frps。被其他程序占用的端口无法强制覆盖。
+            <div class="muted" id="deploy-probe-hint" style="font-size:12px;margin-top:8px">
+              远程部署前会先<b>只读探查</b>目标机是否已部署 frps 或 frpdeck-hub：<b>已部署的服务器不可重复部署</b>；首次部署将返回可复用的 <b>注册 Key</b>，用于注册管理员与后续普通用户账号。
             </div>
 
             <div class="actions mt-20">
@@ -436,7 +495,108 @@ frpdeck client deploy-local local-dev --mode user --json</pre>
     </main>
   </div>
 
-  <!-- MODAL: LOGIN EXISTING NODE -->
+  <!-- MODAL: HUB REGISTER WITH KEY -->
+  <div id="modal-hub-register" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h3>使用 Key 注册远程服务端账号</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal>✕</button>
+      </div>
+      <p class="muted" style="margin-top:0;font-size:12px">首次注册的账号自动成为管理员（可管理 frps 全局、账号与 Key），后续使用同一 Key 注册的账号为普通用户。</p>
+      <form id="hub-register-form">
+        <input type="hidden" name="nodeId">
+        <div class="form-grid">
+          <label class="field"><span>远程服务器 IP / 域名 *</span><input name="host" required placeholder="例如：1.2.3.4"></label>
+          <label class="field"><span>Hub 管理端口</span><input name="hubPort" type="number" value="7500"></label>
+          <label class="field"><span>节点备注名（可选）</span><input name="name" placeholder="例如：公司公网 VPS"></label>
+          <label class="field"><span>注册 Key *</span><input name="registerKey" class="mono" required placeholder="fdk_..."></label>
+          <label class="field"><span>用户名 *</span><input name="username" required minlength="2" maxlength="32" placeholder="2-32位字母/数字/._-"></label>
+          <label class="field"><span>登录密码 *</span><input name="password" type="password" required minlength="6" placeholder="至少 6 位"></label>
+          <label class="field"><span>确认密码 *</span><input name="passwordConfirm" type="password" required minlength="6" placeholder="再次输入密码"></label>
+          <label class="field"><span>TLS 证书指纹（可选）</span><input name="certFingerprint" class="mono" placeholder="留空首次连接自动信任 (TOFU)"></label>
+        </div>
+        <div class="actions mt-20">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="submit" class="btn btn-primary">注册并立即登录</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: HUB LOGIN WITH USERNAME & PASSWORD -->
+  <div id="modal-hub-login" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h3>账号密码登录远程服务端</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal>✕</button>
+      </div>
+      <p class="muted" style="margin-top:0;font-size:12px">在任意电脑上只需输入远程服务端地址与账号密码即可接入 FRPC 并按角色管理远程 frps，无需复制 SSH 或 Token。</p>
+      <form id="hub-login-form">
+        <input type="hidden" name="nodeId">
+        <div class="form-grid">
+          <label class="field"><span>远程服务器 IP / 域名 *</span><input name="host" required placeholder="例如：1.2.3.4"></label>
+          <label class="field"><span>Hub 管理端口</span><input name="hubPort" type="number" value="7500"></label>
+          <label class="field"><span>节点备注名（可选）</span><input name="name" placeholder="例如：阿里云华北"></label>
+          <label class="field"><span>TLS 证书指纹（可选）</span><input name="certFingerprint" class="mono" placeholder="留空首次连接自动信任 (TOFU)"></label>
+          <label class="field"><span>账号 *</span><input name="username" required placeholder="已注册的用户名"></label>
+          <label class="field"><span>密码 *</span><input name="password" type="password" required placeholder="账号密码"></label>
+        </div>
+        <div class="actions mt-20">
+          <button type="button" id="btn-switch-legacy-login" class="btn btn-ghost btn-sm">改用传统 Dashboard 直连</button>
+          <div style="flex:1"></div>
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="submit" class="btn btn-primary">登录并接入</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: FORCED SSH UNINSTALL / RECLAIM -->
+  <div id="modal-ssh-uninstall" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <div class="card-head">
+        <h3>SSH 卸载回收远程 FRPS</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal>✕</button>
+      </div>
+      <div class="alert alert-warn" style="margin-bottom:14px">
+        卸载回收远程服务器上的 <strong>frps</strong> 与 <strong>frpdeck-hub</strong> 必须重新提供 SSH 认证信息。将自动探查并停用移除两个 systemd 服务与安装目录，清理完成后可重新部署。
+      </div>
+      <form id="ssh-uninstall-form">
+        <input type="hidden" name="nodeId">
+        <div class="form-grid">
+          <label class="field"><span>目标服务器 IP / 域名 *</span><input name="host" required placeholder="例如：1.2.3.4"></label>
+          <label class="field"><span>SSH 端口</span><input name="sshPort" type="number" value="22"></label>
+          <label class="field"><span>SSH 用户名</span><input name="sshUser" value="root"></label>
+          <label class="field"><span>SSH 密码</span><input name="sshPassword" type="password" placeholder="填写密码或下方私钥"></label>
+          <label class="field"><span>Sudo 密码（非 root 且非免密时）</span><input name="sudoPassword" type="password" placeholder="留空则默认同 SSH 密码"></label>
+          <label class="field"><span>服务名覆盖（留空自动探查）</span><input name="serviceName" placeholder="留空自动识别"></label>
+        </div>
+        <div class="field" data-key-field>
+          <span class="key-head">
+            <span>SSH 私钥（可选，与密码至少填一项）</span>
+            <label class="btn btn-secondary btn-xs">选择 .pem 文件<input type="file" name="sshKeyFile" accept=".pem,.key,id_rsa,id_ed25519" class="hidden"></label>
+          </span>
+          <textarea name="sshKey" rows="2" class="mono" spellcheck="false" autocomplete="off" placeholder="-----BEGIN RSA PRIVATE KEY-----"></textarea>
+          <input name="sshKeyPass" type="password" class="key-pass hidden" autocomplete="new-password" placeholder="私钥口令 (passphrase)">
+          <div class="key-preview hidden"></div>
+        </div>
+        <label class="checkbox"><input name="sshInsecure" type="checkbox"> 跳过 SSH 主机密钥校验</label>
+        <div class="actions mt-20">
+          <button type="button" class="btn btn-ghost" data-close-modal>关闭</button>
+          <button type="submit" id="btn-ssh-uninstall-submit" class="btn btn-danger">确认通过 SSH 彻底卸载回收</button>
+        </div>
+      </form>
+      <div id="ssh-uninstall-log-wrap" class="mt-20 hidden">
+        <div class="card-head">
+          <strong>卸载实时日志</strong>
+          <span id="ssh-uninstall-badge" class="badge badge-subtle">等待开始</span>
+        </div>
+        <pre id="ssh-uninstall-log" class="console"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: LOGIN EXISTING NODE (LEGACY DASHBOARD) -->
   <div id="modal-login-node" class="modal hidden">
     <div class="modal-card">
       <div class="card-head">

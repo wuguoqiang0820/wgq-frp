@@ -1,6 +1,29 @@
 # frpdeck
 
-Linux 单二进制一体化 **FRP 部署器 + 服务端管理器 + 内置/本地客户端 + Agent CLI**。
+Linux / Windows 跨平台单二进制一体化 **FRP 远程部署回收器 + Hub 多账号控制面 + 服务端管理器 + 内置客户端 + Agent CLI**。
+
+## 多机接入与远程 Hub 工作流
+
+每台日常电脑（Linux / Windows）只需运行本程序的 Web 控制台（`frpdeck serve`）：
+
+1. **通过 SSH 部署远程 `frps + frpdeck-hub`（先探查、不可重复部署）**
+   - 部署前只读探查目标 Linux 服务器是否已部署 `frps` 或 `frpdeck-hub`；**如果已经部署则直接拒绝重复部署**（不修改目标机任何文件）。
+   - 首次部署成功后安装并启动 `frps.service`（内置 Dashboard 仅监听 `127.0.0.1`）与伴生控制面 `frps-hub.service`（默认 HTTPS 端口 `7500`，自签证书 + TOFU 指纹校验），并返回可复用的 **注册 Key (`fdk_...`)**。
+2. **使用注册 Key 注册账号（首号管理员，后续普通用户）**
+   - 凭服务器地址与 `Key` 注册账号：首个注册账号自动成为 **管理员 (`admin`)**，后续使用同一个 `Key` 注册的账号默认为 **普通用户 (`user`)**。
+   - `frps` 通过本地 `[[httpPlugins]]` 对每个账号的专属 `frpcToken` 与隧道前缀进行真实鉴权；停用账号会立即吊销登录态并阻断 `frpc` 重连。
+3. **多台电脑凭账号密码统一接入与管理（无需再传 SSH / Token）**
+   - 在任意 Linux / Windows 电脑打开 Web 界面，输入远程服务器地址 + 账号密码即可登录接入多台远程 `frps`：
+     - **普通用户**：自动获取专属 FRPC 凭据启停本机穿透隧道、查看自己名下在线隧道与流量、修改本人密码。
+     - **管理员**：完整监控大盘 + 无 SSH 在线查看日志、编辑校验 `frps.toml`、启停/重启 `frps` + 管理账号角色/启停 + 查看或轮换注册 Key。
+4. **强制通过 SSH 卸载回收远程 `frps`**
+   - Hub API 刻意不提供免 SSH 卸载接口；需要回收服务器时，点击「SSH 卸载回收」（或执行 `frpdeck server uninstall`）并**重新提供 SSH 信息**，自动清理 `frps` 与 `frpdeck-hub` 两个 `systemd` 服务及安装目录。
+
+```bash
+# 编译 Linux (amd64/arm64) 与 Windows (amd64) 全平台二进制到 ./dist
+# （Windows 客户端远程部署 Linux 时，会自动读取同目录或 ~/.frpdeck/hub-bin/ 下的 frpdeck-linux-<arch>）
+./scripts/build-all.sh ./dist
+```
 
 ## 核心能力
 
