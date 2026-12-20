@@ -20,8 +20,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"frpdeck/internal/flock"
 )
 
 const (
@@ -63,6 +64,18 @@ type Node struct {
 	ConfigPath  string `json:"configPath"`
 	ServiceName string `json:"serviceName"`
 	Firewall    bool   `json:"firewallOpened,omitempty"`
+
+	// Hub control-plane fields (set when deployed with frpdeck-hub or logged in via Hub account).
+	HubEnabled     bool   `json:"hubEnabled,omitempty"`
+	HubURL         string `json:"hubUrl,omitempty"`
+	HubPort        int    `json:"hubPort,omitempty"`
+	HubServiceName string `json:"hubServiceName,omitempty"`
+	HubCertFP      string `json:"hubCertFingerprint,omitempty"`
+	HubUsername    string `json:"hubUsername,omitempty"`
+	HubRole        string `json:"hubRole,omitempty"` // "admin" | "user" | ""
+	HubToken       Secret `json:"hubToken,omitempty"`
+	FrpcUser       string `json:"frpcUser,omitempty"`
+	FrpcUserToken  Secret `json:"frpcUserToken,omitempty"`
 
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
@@ -116,6 +129,8 @@ type Client struct {
 	NodeID     string `json:"nodeId,omitempty"`
 	ServerAddr string `json:"serverAddr"`
 	ServerPort int    `json:"serverPort"`
+	User       string `json:"user,omitempty"`
+	UserToken  Secret `json:"userToken,omitempty"`
 	Token      Secret `json:"token"`
 	TLSEnable  bool   `json:"tlsEnable,omitempty"`
 
@@ -170,18 +185,12 @@ func Open(dir string) (*Store, error) {
 	}
 	s := &Store{dir: dir}
 	// Protect initial master.key creation across concurrent processes.
-	lockPath := filepath.Join(dir, "state.lock")
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	unlock, err := flock.OpenAndLock(filepath.Join(dir, "state.lock"), true)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-		lf.Close()
-		return nil, err
-	}
 	key, err := loadOrCreateKey(filepath.Join(dir, "master.key"))
-	_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-	lf.Close()
+	unlock()
 	if err != nil {
 		return nil, fmt.Errorf("load master key: %w", err)
 	}
@@ -196,8 +205,9 @@ func Open(dir string) (*Store, error) {
 
 func (s *Store) Dir() string { return s.dir }
 
-func (s *Store) BinDir() string   { return filepath.Join(s.dir, "bin") }
-func (s *Store) RunDir() string   { return filepath.Join(s.dir, "run") }
+func (s *Store) BinDir() string    { return filepath.Join(s.dir, "bin") }
+func (s *Store) HubBinDir() string { return filepath.Join(s.dir, "hub-bin") }
+func (s *Store) RunDir() string    { return filepath.Join(s.dir, "run") }
 func (s *Store) LogDir() string   { return filepath.Join(s.dir, "logs") }
 func (s *Store) CacheDir() string { return filepath.Join(s.dir, "cache") }
 func (s *Store) ClientDir(id string) string {
@@ -207,7 +217,7 @@ func (s *Store) KnownHostsPath() string { return filepath.Join(s.dir, "known_hos
 func (s *Store) TokenPath() string      { return filepath.Join(s.dir, "api.token") }
 
 func (s *Store) EnsureDirs() error {
-	for _, d := range []string{s.BinDir(), s.RunDir(), s.LogDir(), s.CacheDir(), filepath.Join(s.dir, "clients")} {
+	for _, d := range []string{s.BinDir(), s.HubBinDir(), s.RunDir(), s.LogDir(), s.CacheDir(), filepath.Join(s.dir, "clients")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}
@@ -237,20 +247,11 @@ func (s *Store) withLock(exclusive bool, fn func(*State) error) error {
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return err
 	}
-	lockPath := filepath.Join(s.dir, "state.lock")
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	unlock, err := flock.OpenAndLock(filepath.Join(s.dir, "state.lock"), exclusive)
 	if err != nil {
 		return err
 	}
-	defer lf.Close()
-	how := syscall.LOCK_SH
-	if exclusive {
-		how = syscall.LOCK_EX
-	}
-	if err := syscall.Flock(int(lf.Fd()), how); err != nil {
-		return err
-	}
-	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	defer unlock()
 
 	st, err := s.load()
 	if err != nil {

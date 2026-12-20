@@ -18,7 +18,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -72,17 +71,6 @@ func startProcess(t *testing.T, exe string) int {
 		_ = cmd.Wait()
 	})
 	return cmd.Process.Pid
-}
-
-// processAlive reports whether pid still runs. A process the test never waits for
-// stays a zombie after it dies, and a zombie answers a signal probe.
-func processAlive(pid int) bool {
-	err := syscall.Kill(pid, 0)
-	if err != nil && !errors.Is(err, syscall.EPERM) {
-		return false
-	}
-	st, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
-	return err != nil || !regexp.MustCompile(`(?m)^State:\s+Z`).Match(st)
 }
 
 // freePort reserves a loopback port for the test; without hold it is released at

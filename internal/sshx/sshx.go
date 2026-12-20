@@ -12,8 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"frpdeck/internal/flock"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -296,15 +297,11 @@ func appendKnownHost(path, hostname string, key ssh.PublicKey) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	unlock, err := flock.OpenAndLock(path+".lock", true)
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return err
-	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer unlock()
 
 	line := knownhosts.Line([]string{hostname}, key)
 	existing, _ := os.ReadFile(path)

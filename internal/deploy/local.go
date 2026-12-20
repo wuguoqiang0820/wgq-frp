@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -68,6 +69,9 @@ func defaultLocalServiceName(c *store.Client) string {
 // DeployLocalClient installs frpc + frpc.toml as a persistent Linux systemd
 // service (user mode by default — no root required — or system mode).
 func DeployLocalClient(ctx context.Context, st *store.Store, c *store.Client, opts LocalDeployOpts) (*LocalDeployResult, error) {
+	if runtime.GOOS != "linux" {
+		return nil, errors.New("本机 systemd 常驻服务仅支持 Linux；Windows 请直接使用内置 frpc 托管运行")
+	}
 	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
 	if mode == "" {
 		mode = "user"

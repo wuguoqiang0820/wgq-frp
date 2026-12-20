@@ -1,7 +1,6 @@
 package frp
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -16,7 +15,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"frpdeck/internal/store"
@@ -131,7 +129,7 @@ func (r *Runner) Start(ctx context.Context, c *store.Client, mirror string, logf
 	cmd := exec.Command(bin, "-c", cfgPath)
 	cmd.Stdout = lf
 	cmd.Stderr = lf
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	detachCmd(cmd)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动 frpc 失败: %w", err)
 	}
@@ -229,7 +227,7 @@ func (r *Runner) Stop(ctx context.Context, c *store.Client) error {
 		return nil
 	}
 	if pidAlive(pid) {
-		_ = syscall.Kill(pid, syscall.SIGTERM)
+		_ = terminatePID(pid)
 		deadline := time.Now().Add(4 * time.Second)
 		for time.Now().Before(deadline) {
 			if !pidAlive(pid) {
@@ -238,7 +236,7 @@ func (r *Runner) Stop(ctx context.Context, c *store.Client) error {
 			time.Sleep(150 * time.Millisecond)
 		}
 		if pidAlive(pid) {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
+			_ = killPID(pid)
 		}
 	}
 	_ = os.Remove(r.pidPath(c.ID))
@@ -317,23 +315,6 @@ func (r *Runner) readPID(id string) (int, bool) {
 		return 0, false
 	}
 	return pid, true
-}
-
-func pidAlive(pid int) bool {
-	if pid <= 1 {
-		return false
-	}
-	if err := syscall.Kill(pid, 0); err != nil {
-		return false
-	}
-	// Verify on Linux that it's actually frpc (guards against PID reuse).
-	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	if err == nil && len(cmdline) > 0 {
-		if !bytes.Contains(cmdline, []byte("frpc")) {
-			return false
-		}
-	}
-	return true
 }
 
 func TailFile(path string, lines int) (string, error) {
