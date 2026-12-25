@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"frpdeck/internal/embedded"
 	"frpdeck/internal/flock"
 )
 
@@ -349,7 +350,6 @@ func ExtractBinary(archivePath, goos, name string) ([]byte, error) {
 // EnsureLocalBinary extracts (and caches) frps/frpc for the local platform.
 func EnsureLocalBinary(ctx context.Context, binDir, version, name, mirror string, logf func(string, ...any)) (string, error) {
 	goos, arch := LocalPlatform()
-	version = ResolveVersion(ctx, version)
 	ext := ""
 	if goos == "windows" {
 		ext = ".exe"
@@ -357,6 +357,27 @@ func EnsureLocalBinary(ctx context.Context, binDir, version, name, mirror string
 	if err := os.MkdirAll(binDir, 0o700); err != nil {
 		return "", err
 	}
+
+	// Prefer built-in embedded binary when bundled and compatible with requested version.
+	var embData []byte
+	var embVer string
+	var embOK bool
+	var embErr error
+	switch name {
+	case "frps":
+		embData, embVer, embOK, embErr = embedded.FRPS(goos, arch, version)
+	case "frpc":
+		embData, embVer, embOK, embErr = embedded.FRPC(goos, arch, version)
+	}
+	if embErr != nil {
+		return "", embErr
+	}
+	if embOK {
+		version = embVer
+	} else {
+		version = ResolveVersion(ctx, version)
+	}
+
 	dest := filepath.Join(binDir, fmt.Sprintf("%s_%s_%s_%s%s", name, version, goos, arch, ext))
 	unlock, err := lockFile(dest + ".lock")
 	if err != nil {
@@ -367,13 +388,21 @@ func EnsureLocalBinary(ctx context.Context, binDir, version, name, mirror string
 	if fi, err := os.Stat(dest); err == nil && fi.Size() > 0 {
 		return dest, nil
 	}
-	ar, err := EnsureArchive(ctx, filepath.Join(filepath.Dir(binDir), "cache"), version, goos, arch, mirror, logf)
-	if err != nil {
-		return "", err
-	}
-	data, err := ExtractBinary(ar.Path, goos, name)
-	if err != nil {
-		return "", err
+	var data []byte
+	if embOK {
+		data = embData
+		if logf != nil {
+			logf("使用程序内置的 %s v%s (%s/%s)，无需临时下载", name, version, goos, arch)
+		}
+	} else {
+		ar, err := EnsureArchive(ctx, filepath.Join(filepath.Dir(binDir), "cache"), version, goos, arch, mirror, logf)
+		if err != nil {
+			return "", err
+		}
+		data, err = ExtractBinary(ar.Path, goos, name)
+		if err != nil {
+			return "", err
+		}
 	}
 	tmpFile, err := os.CreateTemp(binDir, name+".part-*")
 	if err != nil {

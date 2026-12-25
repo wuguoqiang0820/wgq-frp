@@ -1,4 +1,6 @@
 /bin/
 /dist/
+/internal/embedded/assets/*.gz
+/internal/embedded/assets/frp-version.txt
 *.log
 .playwright-mcp/

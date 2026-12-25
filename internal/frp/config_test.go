@@ -101,6 +101,7 @@ func TestDetectRemotePlatform(t *testing.T) {
 func TestParseServerTOML(t *testing.T) {
 	cfg := `
 bindPort = 7001 # custom port
+allowPorts = [{ single = 18080 }, { single = 18081 }, { start = 20000, end = 20100 }]
 vhostHTTPPort = 8080
 subDomainHost = "tun.example.com"
 
@@ -119,6 +120,9 @@ force = true
 	p := ParseServerTOML(cfg)
 	if p.BindPort == nil || *p.BindPort != 7001 {
 		t.Fatalf("BindPort = %v", p.BindPort)
+	}
+	if p.AllowPorts == nil || *p.AllowPorts != "18080,18081,20000-20100" {
+		t.Fatalf("AllowPorts = %v", p.AllowPorts)
 	}
 	if p.DashboardPort == nil || *p.DashboardPort != 7501 {
 		t.Fatalf("DashboardPort = %v", p.DashboardPort)

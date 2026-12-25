@@ -132,22 +132,41 @@ type ParsedServerConfig struct {
 	VhostHTTPPort  *int
 	VhostHTTPSPort *int
 	SubdomainHost  *string
+	AllowPorts     *string
 }
 
 // ParseServerTOML extracts common frps.toml keys (both [section] and dotted forms).
 func ParseServerTOML(content string) ParsedServerConfig {
 	var out ParsedServerConfig
 	section := ""
+	var allowParts []string
+	var curStart, curEnd int
+	flushAllowBlock := func() {
+		if curStart > 0 && curEnd >= curStart {
+			if curStart == curEnd {
+				allowParts = append(allowParts, strconv.Itoa(curStart))
+			} else {
+				allowParts = append(allowParts, fmt.Sprintf("%d-%d", curStart, curEnd))
+			}
+		}
+		curStart, curEnd = 0, 0
+	}
 	for _, rawLine := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripTOMLComment(rawLine))
 		if line == "" {
 			continue
 		}
 		if strings.HasPrefix(line, "[[") && strings.HasSuffix(line, "]]") {
+			if section == "allowPorts" {
+				flushAllowBlock()
+			}
 			section = strings.TrimSpace(line[2 : len(line)-2])
 			continue
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			if section == "allowPorts" {
+				flushAllowBlock()
+			}
 			section = strings.TrimSpace(line[1 : len(line)-1])
 			continue
 		}
@@ -197,6 +216,73 @@ func ParseServerTOML(content string) ParsedServerConfig {
 		case "transport.tls.force":
 			if b, ok := parseTOMLBool(val); ok {
 				out.TLSOnly = &b
+			}
+		case "allowPorts":
+			allowParts = append(allowParts, parseInlineAllowPorts(val)...)
+		case "allowPorts.single":
+			if n, ok := parseTOMLInt(val); ok && n > 0 {
+				allowParts = append(allowParts, strconv.Itoa(n))
+			}
+		case "allowPorts.start":
+			if n, ok := parseTOMLInt(val); ok && n > 0 {
+				curStart = n
+			}
+		case "allowPorts.end":
+			if n, ok := parseTOMLInt(val); ok && n > 0 {
+				curEnd = n
+			}
+		}
+	}
+	if section == "allowPorts" {
+		flushAllowBlock()
+	}
+	if len(allowParts) > 0 {
+		joined := strings.Join(allowParts, ",")
+		out.AllowPorts = &joined
+	}
+	return out
+}
+
+func parseInlineAllowPorts(val string) []string {
+	var out []string
+	for {
+		open := strings.IndexByte(val, '{')
+		if open < 0 {
+			break
+		}
+		close := strings.IndexByte(val[open+1:], '}')
+		if close < 0 {
+			break
+		}
+		body := val[open+1 : open+1+close]
+		val = val[open+1+close+1:]
+		var single, start, end int
+		for _, pair := range strings.Split(body, ",") {
+			eq := strings.IndexByte(pair, '=')
+			if eq <= 0 {
+				continue
+			}
+			k := strings.TrimSpace(pair[:eq])
+			n, ok := parseTOMLInt(strings.TrimSpace(pair[eq+1:]))
+			if !ok || n <= 0 {
+				continue
+			}
+			switch k {
+			case "single":
+				single = n
+			case "start":
+				start = n
+			case "end":
+				end = n
+			}
+		}
+		if single > 0 {
+			out = append(out, strconv.Itoa(single))
+		} else if start > 0 && end >= start {
+			if start == end {
+				out = append(out, strconv.Itoa(start))
+			} else {
+				out = append(out, fmt.Sprintf("%d-%d", start, end))
 			}
 		}
 	}
