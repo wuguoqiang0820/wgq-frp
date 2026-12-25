@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "FRPDeck",
+    "description": "Offline SSH deployment of frps + multi-account Hub control plane, encrypted backup/restore, and built-in frpc tunnels.",
+    "detail": "dsh/docs/detail.en.md"
+  }
+}

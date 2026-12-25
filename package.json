@@ -1,0 +1,38 @@
+{
+  "name": "dsh-frpdeck",
+  "version": "0.1.0",
+  "description": "FRP 远程部署、多账号 Hub 控制面、卸载备份恢复与内置内网穿透客户端",
+  "type": "module",
+  "scripts": {
+    "test": "node --test dsh/tests/*.test.mjs"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.1"
+  },
+  "exports": {
+    ".": "./dsh/index.js",
+    "./client": "./dsh/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./dsh/icon.svg"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "dsh",
+    "locale",
+    "bin/frpdeck",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
+    }
+  }
+}

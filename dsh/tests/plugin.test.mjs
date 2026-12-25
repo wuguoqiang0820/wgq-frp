@@ -1,0 +1,438 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+import * as hostPlugin from '../index.js';
+import { FrpdeckBridge } from '../lib/bridge.js';
+import { createFrpdeckToolsController } from '../lib/tools.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+function makeMockServer(handler) {
+  return new Promise(resolve => {
+    const server = http.createServer(handler);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve({
+        server,
+        url: `http://127.0.0.1:${addr.port}`,
+        close: () => new Promise(r => server.close(r)),
+      });
+    });
+  });
+}
+
+function httpRequest(url, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const req = http.request({
+      hostname: u.hostname,
+      port: u.port,
+      path: opts.rawPath || (u.pathname + u.search),
+      method: opts.method || 'GET',
+      headers: opts.headers || {},
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(body); } catch {}
+        resolve({ status: res.statusCode, headers: res.headers, body, json });
+      });
+    });
+    req.on('error', reject);
+    if (opts.body) req.write(opts.body);
+    req.end();
+  });
+}
+
+test('DSH bundle manifest, exports, patch, icon, locales, and detail docs are valid', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkg.name, 'dsh-frpdeck');
+  assert.equal(pkg.type, 'module');
+  assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml');
+  assert.equal(pkg.dsh?.client?.platform, 'web');
+  assert.equal(pkg.dsh?.client?.immediately, true);
+  assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-plugin-manager'));
+
+  for (const key of ['.', './client', './package.json', './locale/*.json', './icon']) {
+    assert.ok(pkg.exports[key], `missing export ${key}`);
+  }
+
+  const patch = fs.readFileSync(path.join(ROOT, 'cordis.patch.yml'), 'utf8');
+  assert.match(patch, /name:\s*['"]?dsh-frpdeck['"]?/);
+  assert.ok(fs.existsSync(path.join(ROOT, 'dsh/icon.svg')));
+
+  for (const lang of ['zh', 'en']) {
+    const loc = JSON.parse(fs.readFileSync(path.join(ROOT, `locale/${lang}.json`), 'utf8'));
+    assert.ok(loc.meta?.title, `${lang} meta.title required`);
+    assert.ok(loc.meta?.description, `${lang} meta.description required`);
+    assert.ok(loc.meta?.detail, `${lang} meta.detail required`);
+    const detailPath = path.join(ROOT, loc.meta.detail);
+    assert.ok(fs.existsSync(detailPath), `${lang} detail doc missing: ${detailPath}`);
+  }
+});
+
+test('Host apply() has zero startup overhead and keeps Agent tools OFF by default', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'frpdeck-dsh-home-'));
+  const prevHome = process.env.FRPDECK_HOME;
+  process.env.FRPDECK_HOME = tmpHome;
+
+  const routes = [];
+  const registeredTools = [];
+  const cleanups = [];
+  const ctx = {
+    get(service) {
+      if (service === 'webServer') {
+        return {
+          register(def) {
+            routes.push({ def, disposed: false });
+            const item = routes[routes.length - 1];
+            return () => { item.disposed = true; };
+          },
+        };
+      }
+      if (service === 'tools') {
+        return {
+          register(def) {
+            registeredTools.push({ def, disposed: false });
+            const item = registeredTools[registeredTools.length - 1];
+            return () => { item.disposed = true; };
+          },
+        };
+      }
+      return null;
+    },
+    effect(fn) {
+      const dispose = fn();
+      if (typeof dispose === 'function') cleanups.push(dispose);
+    },
+  };
+
+  try {
+    assert.equal(hostPlugin.name, 'dsh-frpdeck');
+    assert.deepEqual(hostPlugin.inject, ['webServer', 'tools']);
+
+    const t0 = Date.now();
+    hostPlugin.apply(ctx);
+    const elapsed = Date.now() - t0;
+
+    assert.ok(elapsed < 200, `apply() should be instant without spawning child processes, took ${elapsed}ms`);
+    assert.equal(routes.length, 1);
+    assert.equal(routes[0].def.kind, 'prefix');
+    assert.equal(routes[0].def.path, '/api/frpdeck');
+    assert.equal(routes[0].def.auth, 'required');
+    // Default OFF so Agent tool budget is untouched
+    assert.equal(registeredTools.length, 0);
+
+    for (const fn of cleanups) fn();
+    assert.equal(routes[0].disposed, true);
+  } finally {
+    if (prevHome === undefined) delete process.env.FRPDECK_HOME;
+    else process.env.FRPDECK_HOME = prevHome;
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('FrpdeckBridge hot-toggles Agent tools via /plugin-config, persists setting, proxies REST/SSE, and never kills external daemon', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'frpdeck-dsh-test-'));
+  const token = 'test-secret-api-token-12345';
+  fs.writeFileSync(path.join(tmpDir, 'api.token'), `${token}\n`, { mode: 0o600 });
+
+  const seenHeaders = [];
+  const upstream = await makeMockServer((req, res) => {
+    seenHeaders.push({ url: req.url, method: req.method, headers: req.headers });
+    if (req.url === '/api/v1/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, data: { status: 'ok', embedded: { frpVersion: '0.72.1', frps: ['linux/amd64'], hub: ['linux/amd64'] } } }));
+      return;
+    }
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+      return;
+    }
+    if (req.url === '/api/v1/nodes') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': 'frpdeck_sid=leak' });
+      res.end(JSON.stringify({ ok: true, data: [{ id: 'n1', name: 'aliyun', host: '1.2.3.4', bindPort: 7000, hubEnabled: true, hubLoggedIn: true, hubUsername: 'admin', hubRole: 'admin' }] }));
+      return;
+    }
+    if (req.url === '/api/v1/clients') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, data: [{ id: 'c1', name: 'laptop', serverAddr: '1.2.3.4', serverPort: 7000, proxies: [{ name: 'ssh' }], builtin: { running: true, pid: 4242 } }] }));
+      return;
+    }
+    if (req.url === '/api/v1/backups') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, data: [] }));
+      return;
+    }
+    if (req.url === '/api/v1/clients/c1/reload' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, data: { reloaded: true } }));
+      return;
+    }
+    if (req.url === '/api/v1/deploy/jobs/job1/stream') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('event: log\ndata: {"line":"step 1"}\n\n');
+      res.write('event: done\ndata: {"status":"success"}\n\n');
+      res.end();
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'not found' }));
+  });
+
+  let routeHandler = null;
+  const tools = new Map();
+  const ctx = {
+    get(svc) {
+      if (svc === 'webServer') {
+        return {
+          register(def) {
+            routeHandler = def.handler;
+            return () => { routeHandler = null; };
+          },
+        };
+      }
+      if (svc === 'tools') {
+        return {
+          register(def) {
+            tools.set(def.name, def);
+            return () => { tools.delete(def.name); };
+          },
+        };
+      }
+      return null;
+    },
+  };
+
+  const bridge = new FrpdeckBridge(ctx, { dataDir: tmpDir, targetUrl: upstream.url });
+  const toolsController = createFrpdeckToolsController(ctx, bridge);
+  bridge.attachToolsController(toolsController);
+  bridge.start();
+
+  const proxyHost = await makeMockServer((req, res) => {
+    if (!routeHandler) { res.writeHead(404); res.end(); return; }
+    routeHandler(req, res);
+  });
+
+  try {
+    // 1. /api/frpdeck/meta reports independent online service + Agent tools OFF by default
+    const metaRes = await httpRequest(`${proxyHost.url}/api/frpdeck/meta`);
+    assert.equal(metaRes.status, 200);
+    assert.equal(metaRes.json.ok, true);
+    assert.equal(metaRes.json.data.ready, true);
+    assert.equal(metaRes.json.data.independent, true);
+    assert.equal(metaRes.json.data.embedded.frpVersion, '0.72.1');
+    assert.equal(metaRes.json.data.agentTools.enabled, false);
+    assert.equal(metaRes.json.data.agentTools.registeredCount, 0);
+    assert.equal(tools.size, 0);
+
+    // 2. Toggle Agent tools ON at runtime via PUT /api/frpdeck/plugin-config
+    const enableRes = await httpRequest(`${proxyHost.url}/api/frpdeck/plugin-config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ exposeAgentTools: true }),
+    });
+    assert.equal(enableRes.status, 200);
+    assert.equal(enableRes.json.data.agentTools.enabled, true);
+    assert.equal(enableRes.json.data.agentTools.registeredCount, 2);
+    assert.equal(tools.size, 2);
+
+    // Verify persistence on disk
+    const persisted = JSON.parse(fs.readFileSync(path.join(tmpDir, 'dsh-plugin.json'), 'utf8'));
+    assert.equal(persisted.exposeAgentTools, true);
+
+    // 3. Agent tools work while enabled
+    const statusOut = await tools.get('frpdeck_status').execute({});
+    assert.equal(statusOut.ok, true);
+    assert.match(statusOut.summary, /aliyun/);
+    assert.match(statusOut.summary, /PID=4242/);
+
+    const ctrlOut = await tools.get('frpdeck_client_control').execute({ client: 'laptop', action: 'reload' });
+    assert.equal(ctrlOut.ok, true);
+    assert.match(ctrlOut.message, /reload/);
+
+    // 4. Toggle Agent tools OFF at runtime -> immediately disposed
+    const disableRes = await httpRequest(`${proxyHost.url}/api/frpdeck/plugin-config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ exposeAgentTools: false }),
+    });
+    assert.equal(disableRes.status, 200);
+    assert.equal(disableRes.json.data.agentTools.enabled, false);
+    assert.equal(disableRes.json.data.agentTools.registeredCount, 0);
+    assert.equal(tools.size, 0);
+
+    // 5. Proxy injects Bearer token, strips incoming cookie/origin/auth, and strips set-cookie
+    const nodesRes = await httpRequest(`${proxyHost.url}/api/frpdeck/api/v1/nodes`, {
+      headers: {
+        Cookie: 'dsh_session=should_not_leak',
+        Origin: 'http://127.0.0.1:3080',
+        Authorization: 'Bearer wrong',
+      },
+    });
+    assert.equal(nodesRes.status, 200);
+    assert.equal(nodesRes.json.data.length, 1);
+    assert.equal(nodesRes.headers['set-cookie'], undefined);
+    const nodeReq = seenHeaders.find(r => r.url === '/api/v1/nodes');
+    assert.equal(nodeReq.headers.authorization, `Bearer ${token}`);
+    assert.equal(nodeReq.headers.cookie, undefined);
+    assert.equal(nodeReq.headers.origin, undefined);
+
+    // 6. SSE stream passes through with no-cache headers
+    const sseRes = await httpRequest(`${proxyHost.url}/api/frpdeck/api/v1/deploy/jobs/job1/stream`);
+    assert.equal(sseRes.status, 200);
+    assert.match(sseRes.headers['cache-control'] || '', /no-cache/);
+    assert.match(sseRes.body, /event: log/);
+    assert.match(sseRes.body, /event: done/);
+
+    // 7. Disposing the plugin detaches routes without touching the external upstream daemon
+    toolsController.dispose();
+    bridge.dispose();
+    assert.equal(routeHandler, null);
+    const stillAlive = await httpRequest(`${upstream.url}/api/v1/health`);
+    assert.equal(stillAlive.status, 200);
+    assert.equal(stillAlive.json.ok, true);
+  } finally {
+    await proxyHost.close();
+    await upstream.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FrpdeckBridge returns 503 daemon_offline without spawning when independent daemon is down', async () => {
+  const probe = await makeMockServer((_req, res) => { res.end(); });
+  const deadUrl = probe.url;
+  await probe.close();
+
+  let routeHandler = null;
+  const ctx = {
+    get(svc) {
+      if (svc === 'webServer') {
+        return {
+          register(def) {
+            routeHandler = def.handler;
+            return () => { routeHandler = null; };
+          },
+        };
+      }
+      return null;
+    },
+  };
+  const bridge = new FrpdeckBridge(ctx, { targetUrl: deadUrl });
+  bridge.start();
+  const proxyHost = await makeMockServer((req, res) => routeHandler(req, res));
+
+  try {
+    const metaRes = await httpRequest(`${proxyHost.url}/api/frpdeck/meta`);
+    assert.equal(metaRes.status, 200);
+    assert.equal(metaRes.json.data.ready, false);
+
+    const apiRes = await httpRequest(`${proxyHost.url}/api/frpdeck/api/v1/nodes`);
+    assert.equal(apiRes.status, 503);
+    assert.equal(apiRes.json.code, 'daemon_offline');
+
+    // Path traversal attempts are rejected before hitting upstream (raw wire paths)
+    const trav1 = await httpRequest(proxyHost.url, { rawPath: '/api/frpdeck/api/v1/../meta' });
+    assert.ok(trav1.status === 400 || trav1.status === 404);
+    const trav2 = await httpRequest(proxyHost.url, { rawPath: '/api/frpdeck/api/v1/%2e%2e/secret' });
+    assert.equal(trav2.status, 400);
+  } finally {
+    bridge.dispose();
+    await proxyHost.close();
+  }
+});
+
+test('FrpdeckBridge refuses local service start/install when targeting non-loopback FRPDECK_URL', async () => {
+  const bridge = new FrpdeckBridge(null, { targetUrl: 'http://192.168.1.99:17500' });
+  await assert.rejects(() => bridge.startBackgroundService(), /远端主机/);
+  if (process.platform === 'linux') {
+    await assert.rejects(() => bridge.installSystemdService(), /远端主机/);
+  }
+});
+
+test('Client bundle registers Plugin Detail slots (bundle.config, detail.badge, detail.actions) with subject guards', () => {
+  const clientCode = fs.readFileSync(path.join(ROOT, 'dsh/client.js'), 'utf8');
+  let loadedModule = null;
+
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(spec) {
+          loadedModule = spec;
+        },
+      },
+    },
+    console,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(clientCode, sandbox, { filename: 'dsh/client.js' });
+
+  assert.ok(loadedModule, 'client bundle did not call window.__ModuleLoader__.load');
+  assert.equal(loadedModule.id, 'dsh-frpdeck');
+
+  const fakeReact = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useState: init => [typeof init === 'function' ? init() : init, () => {}],
+    useEffect: () => {},
+    useRef: init => ({ current: init }),
+    useCallback: fn => fn,
+  };
+
+  const clientPlugin = loadedModule.factory(id => {
+    if (id === 'react') return fakeReact;
+    throw new Error(`unexpected require(${id})`);
+  });
+
+  assert.deepEqual(Array.from(clientPlugin.inject), ['slots']);
+
+  const registrations = [];
+  const ctx = {
+    slots: {
+      inject(_name, fn) { fn(); },
+      register(meta, component) {
+        registrations.push({ meta, component });
+        return () => {};
+      },
+    },
+  };
+
+  clientPlugin.apply(ctx);
+
+  const byName = Object.fromEntries(registrations.map(r => [r.meta.name, r]));
+  assert.ok(byName['plugins.bundle.config'], 'must register plugins.bundle.config');
+  assert.equal(byName['plugins.bundle.config'].meta.key, 'dsh-frpdeck');
+  assert.ok(byName['plugins.detail.badge'], 'must register plugins.detail.badge');
+  assert.ok(byName['plugins.detail.actions'], 'must register plugins.detail.actions');
+
+  const otherBundle = { kind: 'bundle', pkg: { name: 'dsh-whaley' } };
+  const myBundle = { kind: 'bundle', pkg: { name: 'dsh-frpdeck' } };
+  const rowSubject = { kind: 'row', pkg: { name: 'dsh-frpdeck' }, row: { rowId: 'frpdeck' } };
+
+  assert.equal(byName['plugins.detail.badge'].component({ subject: otherBundle }), null);
+  assert.equal(byName['plugins.detail.badge'].component({ subject: rowSubject }), null);
+  assert.notEqual(byName['plugins.detail.badge'].component({ subject: myBundle }), null);
+
+  assert.equal(byName['plugins.detail.actions'].component({ subject: otherBundle }), null);
+  assert.equal(byName['plugins.detail.actions'].component({ subject: rowSubject }), null);
+  assert.notEqual(byName['plugins.detail.actions'].component({ subject: myBundle }), null);
+
+  // Main console renders hero strip with Agent Tools toggle switch without crashing
+  const rendered = byName['plugins.bundle.config'].component({ view: 'page' });
+  assert.equal(rendered.type, 'div');
+  assert.equal(rendered.props.className, 'fd-root');
+
+  const json = JSON.stringify(rendered, (_k, v) => (typeof v === 'function' ? `[fn:${v.name}]` : v));
+  assert.match(json, /fd-hero-grid/);
+  assert.match(json, /Agent 工具开放/);
+  assert.match(json, /fd-seg-tabs/);
+});

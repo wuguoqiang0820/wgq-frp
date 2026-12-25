@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "FRPDeck 内网穿透",
+    "description": "内置服务端零下载 SSH 部署、多账号 Hub 控制面、卸载备份与跨机恢复、内置 FRPC 客户端。",
+    "detail": "dsh/docs/detail.zh.md"
+  }
+}

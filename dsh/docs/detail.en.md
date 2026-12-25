@@ -1,0 +1,1 @@
+All-in-one FRP server deployer, multi-account Hub control plane, encrypted backup/restore, and built-in `frpc` tunnel manager with bundled server binaries. Shares local `~/.frpdeck` state seamlessly with the CLI.
