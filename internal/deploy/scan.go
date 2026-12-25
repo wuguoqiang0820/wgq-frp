@@ -271,7 +271,7 @@ func (e *ServerExistsError) Error() string {
 			fmt.Fprintf(&b, "  - %s\n", c.Message)
 		}
 		b.WriteString("处理建议:\n")
-		b.WriteString("  · 如需接入和管理已有服务：请使用首次部署返回的 Key 注册账号，或直接使用账号密码登录\n")
+		b.WriteString("  · 如需接入和管理已有服务：请通过 SSH 注册账号，或直接使用已有账号密码登录\n")
 		b.WriteString("  · 如需重新部署：请先通过 SSH 执行「卸载回收远程 frps」彻底清理旧服务后再部署\n")
 		return strings.TrimRight(b.String(), "\n")
 	}
@@ -434,6 +434,11 @@ func ScanExisting(ctx context.Context, r remoteRunner, req ServerRequest, sudoPa
 // read-only scan and assessment a deploy would run, with the deploy defaults
 // filled in for whatever the request left unset.
 func ProbeServer(ctx context.Context, st *store.Store, r remoteRunner, req ServerRequest) (*ServerScan, error) {
+	if strings.TrimSpace(req.BackupID) != "" && st != nil {
+		if bak, err := LoadBackupForDeploy(st, req.BackupID); err == nil {
+			applyBackupToRequest(&req, bak)
+		}
+	}
 	if req.BindPort == 0 {
 		req.BindPort = 7000
 	}
@@ -930,7 +935,7 @@ func (sc *ServerScan) Assess(req ServerRequest, known *store.Node) {
 		if sc.HubDetected || sc.InPlace || sc.Existing {
 			sc.AlreadyDeployed = true
 			if sc.HubDetected {
-				add("deployed", true, "%s已部署 frpdeck-hub 控制服务，不可重复部署（请直接用 Key 注册/账密登录，或先通过 SSH 卸载回收）", sc.hostWord())
+				add("deployed", true, "%s已部署 frpdeck-hub 控制服务，不可重复部署（请直接用账号密码登录或通过 SSH 注册新账号，如需重装请先通过 SSH 卸载回收）", sc.hostWord())
 			} else if sc.InPlace {
 				add("deployed", true, "%s已部署本工具管理的 frps 服务 (%s)，不可重复部署（如需重装请先通过 SSH 卸载回收）", sc.hostWord(), target)
 			} else {

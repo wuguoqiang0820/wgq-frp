@@ -174,22 +174,6 @@ func (c *Client) Health(ctx context.Context) (*HealthInfo, error) {
 	return &h, nil
 }
 
-func (c *Client) Register(ctx context.Context, registerKey, username, password string) (*AuthResult, error) {
-	var env struct {
-		OK   bool       `json:"ok"`
-		Data AuthResult `json:"data"`
-	}
-	err := c.do(ctx, http.MethodPost, "/hub/api/v1/auth/register", map[string]string{
-		"registerKey": registerKey,
-		"username":    username,
-		"password":    password,
-	}, &env)
-	if err != nil {
-		return nil, err
-	}
-	return &env.Data, nil
-}
-
 func (c *Client) Login(ctx context.Context, username, password string) (*AuthResult, error) {
 	var env struct {
 		OK   bool       `json:"ok"`
@@ -355,30 +339,4 @@ func (c *Client) UpdateUser(ctx context.Context, id string, role *string, disabl
 
 func (c *Client) DeleteUser(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/hub/api/v1/admin/users/"+url.PathEscape(id), nil, nil)
-}
-
-func (c *Client) GetRegisterKey(ctx context.Context) (string, error) {
-	var env struct {
-		OK   bool `json:"ok"`
-		Data struct {
-			RegisterKey string `json:"registerKey"`
-		} `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/hub/api/v1/admin/register-key", nil, &env); err != nil {
-		return "", err
-	}
-	return env.Data.RegisterKey, nil
-}
-
-func (c *Client) RotateRegisterKey(ctx context.Context) (string, error) {
-	var env struct {
-		OK   bool `json:"ok"`
-		Data struct {
-			RegisterKey string `json:"registerKey"`
-		} `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodPost, "/hub/api/v1/admin/register-key/rotate", nil, &env); err != nil {
-		return "", err
-	}
-	return env.Data.RegisterKey, nil
 }

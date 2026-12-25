@@ -16,16 +16,11 @@ import (
 	"frpdeck/internal/store"
 )
 
-type HubRegisterRequest struct {
-	NodeID          string `json:"nodeId,omitempty"`
-	Name            string `json:"name,omitempty"`
-	HubURL          string `json:"hubUrl,omitempty"`
-	Host            string `json:"host,omitempty"`
-	HubPort         int    `json:"hubPort,omitempty"`
-	CertFingerprint string `json:"certFingerprint,omitempty"`
-	RegisterKey     string `json:"registerKey"`
-	Username        string `json:"username"`
-	Password        string `json:"password"`
+type HubSSHRegisterResult struct {
+	Node         *NodeView      `json:"node"`
+	User         hub.PublicUser `json:"user"`
+	LoggedIn     bool           `json:"loggedIn"`
+	LoginWarning string         `json:"loginWarning,omitempty"`
 }
 
 type HubLoginRequest struct {
@@ -98,29 +93,100 @@ func (s *Service) resolveHubEndpoint(nodeID, rawURL, host string, port int, cert
 	return targetNode, rawURL, h, p, hub.NormalizeFingerprint(certFP), nil
 }
 
-// HubRegisterNode registers an account on a remote frpdeck-hub using the
-// reusable RegisterKey and saves/updates the authenticated Hub node locally.
-func (s *Service) HubRegisterNode(ctx context.Context, req HubRegisterRequest) (*NodeView, *hub.AuthResult, error) {
-	existing, baseURL, host, hubPort, fp, err := s.resolveHubEndpoint(req.NodeID, req.HubURL, req.Host, req.HubPort, req.CertFingerprint)
+// HubSSHRegisterNode connects to a deployed remote Linux server over SSH to
+// register a new Hub account ("admin" or "user"), then automatically logs in
+// over HTTPS so the local client can immediately use FRPC and manage frps.
+func (s *Service) HubSSHRegisterNode(ctx context.Context, req deploy.SSHRegisterRequest) (*HubSSHRegisterResult, error) {
+	regRes, err := deploy.RegisterAccountViaSSH(ctx, s.Store, req)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	hc := hub.NewClient(hub.ClientOptions{
-		BaseURL:         baseURL,
-		CertFingerprint: fp,
+
+	// Automatically log into the remote Hub over HTTPS with the newly created account.
+	view, authRes, loginErr := s.HubLoginNode(ctx, HubLoginRequest{
+		NodeID:          req.NodeID,
+		Name:            req.Name,
+		HubURL:          regRes.HubURL,
+		Host:            regRes.Host,
+		HubPort:         regRes.HubPort,
+		CertFingerprint: regRes.HubCertFingerprint,
+		Username:        regRes.User.Username,
+		Password:        req.Password,
 	})
-	authRes, err := hc.Register(ctx, req.RegisterKey, req.Username, req.Password)
+	if loginErr == nil {
+		return &HubSSHRegisterResult{
+			Node:     view,
+			User:     authRes.User,
+			LoggedIn: true,
+		}, nil
+	}
+
+	// Account was created via SSH, but HTTPS port may not be reachable yet (e.g. cloud SG closed).
+	// Persist the discovered Hub node metadata anyway and inform the caller.
+	nodeView, _ := s.upsertUnauthenticatedHubNode(req.NodeID, req.Name, regRes)
+	return &HubSSHRegisterResult{
+		Node:         nodeView,
+		User:         regRes.User,
+		LoggedIn:     false,
+		LoginWarning: fmt.Sprintf("账号 %s (%s) 已通过 SSH 注册成功，但暂无法直连 %s 自动登录（%v）；放行安全组端口后可直接用账密登录", regRes.User.Username, regRes.User.Role, regRes.HubURL, loginErr),
+	}, nil
+}
+
+func (s *Service) upsertUnauthenticatedHubNode(nodeID, name string, reg *deploy.SSHRegisterResult) (*NodeView, error) {
+	now := time.Now()
+	var saved *store.Node
+	err := s.Store.Update(func(st *store.State) error {
+		if nodeID != "" {
+			for _, n := range st.Nodes {
+				if n.ID == nodeID {
+					saved = n
+					break
+				}
+			}
+		}
+		if saved == nil {
+			for _, n := range st.Nodes {
+				if n.HubEnabled && strings.EqualFold(strings.TrimRight(n.HubURL, "/"), strings.TrimRight(reg.HubURL, "/")) {
+					saved = n
+					break
+				}
+			}
+		}
+		if saved == nil {
+			nodeName := strings.TrimSpace(name)
+			if nodeName == "" {
+				nodeName = reg.Host
+			}
+			saved = &store.Node{
+				ID:             store.NewID("node"),
+				Name:           nodeName,
+				Host:           reg.Host,
+				BindPort:       defaultInt(reg.BindPort, 7000),
+				ServiceName:    "frps",
+				HubServiceName: hub.HubServiceName("frps"),
+				InstallDir:     "/opt/frpdeck-frps",
+				CreatedAt:      now,
+			}
+			st.Nodes = append(st.Nodes, saved)
+		}
+		saved.Host = reg.Host
+		saved.HubEnabled = true
+		saved.HubURL = reg.HubURL
+		saved.HubPort = reg.HubPort
+		if reg.HubCertFingerprint != "" {
+			saved.HubCertFP = reg.HubCertFingerprint
+		}
+		if reg.BindPort > 0 {
+			saved.BindPort = reg.BindPort
+		}
+		saved.UpdatedAt = now
+		return nil
+	})
 	if err != nil {
-		return nil, nil, mapHubErr(err)
+		return nil, err
 	}
-	if fp == "" {
-		fp = hc.SeenFingerprint()
-	}
-	view, err := s.saveHubAuthNode(ctx, existing, req.Name, baseURL, host, hubPort, fp, authRes)
-	if err != nil {
-		return nil, nil, err
-	}
-	return view, authRes, nil
+	v := s.toNodeView(saved)
+	return &v, nil
 }
 
 // HubLoginNode logs into a remote frpdeck-hub with username/password from any
@@ -439,38 +505,6 @@ func (s *Service) HubDeleteUser(ctx context.Context, idOrName, userID string) er
 		return mapHubErr(err)
 	}
 	return nil
-}
-
-func (s *Service) HubGetRegisterKey(ctx context.Context, idOrName string) (string, error) {
-	n, err := s.FindNode(idOrName)
-	if err != nil {
-		return "", err
-	}
-	hc, err := s.HubClientForNode(n)
-	if err != nil {
-		return "", err
-	}
-	rk, err := hc.GetRegisterKey(ctx)
-	if err != nil {
-		return "", mapHubErr(err)
-	}
-	return rk, nil
-}
-
-func (s *Service) HubRotateRegisterKey(ctx context.Context, idOrName string) (string, error) {
-	n, err := s.FindNode(idOrName)
-	if err != nil {
-		return "", err
-	}
-	hc, err := s.HubClientForNode(n)
-	if err != nil {
-		return "", err
-	}
-	rk, err := hc.RotateRegisterKey(ctx)
-	if err != nil {
-		return "", mapHubErr(err)
-	}
-	return rk, nil
 }
 
 // ---------- Unified Node Ops (route Hub nodes over HTTPS, legacy over SSH/Dashboard) ----------

@@ -139,7 +139,6 @@ func (s *Server) syncConfigFromTOML(tomlContent string) {
 	s.cfgMu.Unlock()
 
 	if cfgPath != "" {
-		cfgCopy.InitRegisterKey = ""
 		_ = SaveConfig(cfgPath, &cfgCopy)
 	}
 }
@@ -171,9 +170,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) routes() {
-	// Public
+	// Public (NO public register route: accounts are registered exclusively over SSH!)
 	s.mux.HandleFunc("GET /hub/api/v1/health", s.handleHealth)
-	s.mux.HandleFunc("POST /hub/api/v1/auth/register", s.handleRegister)
 	s.mux.HandleFunc("POST /hub/api/v1/auth/login", s.handleLogin)
 
 	// Authenticated (user & admin)
@@ -193,8 +191,6 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /hub/api/v1/admin/users", s.withAuth(true, s.handleListUsers))
 	s.mux.HandleFunc("PUT /hub/api/v1/admin/users/{id}", s.withAuth(true, s.handleUpdateUser))
 	s.mux.HandleFunc("DELETE /hub/api/v1/admin/users/{id}", s.withAuth(true, s.handleDeleteUser))
-	s.mux.HandleFunc("GET /hub/api/v1/admin/register-key", s.withAuth(true, s.handleGetRegisterKey))
-	s.mux.HandleFunc("POST /hub/api/v1/admin/register-key/rotate", s.withAuth(true, s.handleRotateRegisterKey))
 }
 
 type authCtx struct {
@@ -233,35 +229,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Initialized:  init,
 		FrpsBindPort: cfg.FrpsBindPort,
 		FrpsVersion:  cfg.FrpsVersion,
-	})
-}
-
-func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
-	if !s.limiter.allow(clientIP(r)) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "请求过于频繁，请稍后再试"})
-		return
-	}
-	var req struct {
-		RegisterKey string `json:"registerKey"`
-		Username    string `json:"username"`
-		Password    string `json:"password"`
-	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	u, sessTok, frpcTok, err := s.store.Register(req.RegisterKey, req.Username, req.Password)
-	if err != nil {
-		writeHubError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"ok": true,
-		"data": AuthResult{
-			Token:      sessTok,
-			User:       u,
-			Connection: s.connectionProfile(u, frpcTok),
-		},
 	})
 }
 
@@ -553,24 +520,6 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, ac aut
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleGetRegisterKey(w http.ResponseWriter, r *http.Request, ac authCtx) {
-	rk, err := s.store.GetRegisterKey()
-	if err != nil {
-		writeHubError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": map[string]any{"registerKey": rk}})
-}
-
-func (s *Server) handleRotateRegisterKey(w http.ResponseWriter, r *http.Request, ac authCtx) {
-	rk, err := s.store.RotateRegisterKey()
-	if err != nil {
-		writeHubError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": map[string]any{"registerKey": rk}})
-}
-
 // Run starts both the localhost frps HTTP plugin listener and the public Hub
 // API listener (HTTPS by default) until ctx is cancelled.
 func (s *Server) Run(ctx context.Context, logf func(string, ...any)) error {
@@ -685,7 +634,7 @@ func writeHubError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrLastAdmin), errors.Is(err, ErrCannotDelSelf):
 		code = http.StatusBadRequest
-	case errors.Is(err, ErrInvalidKey), errors.Is(err, ErrInvalidCreds), errors.Is(err, ErrUnauthorized):
+	case errors.Is(err, ErrInvalidCreds), errors.Is(err, ErrUnauthorized):
 		code = http.StatusUnauthorized
 	case errors.Is(err, ErrUserDisabled), errors.Is(err, ErrForbidden):
 		code = http.StatusForbidden

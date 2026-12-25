@@ -65,11 +65,20 @@ func (s *Server) handleFrpsPlugin(w http.ResponseWriter, r *http.Request) {
 			writePluginResp(w, true, "invalid login content")
 			return
 		}
+		user := strings.TrimSpace(c.User)
 		tok := ""
 		if c.Metas != nil {
-			tok = c.Metas["token"]
+			tok = strings.TrimSpace(c.Metas["token"])
 		}
-		if _, ok := s.store.VerifyFrpcAuth(c.User, tok); !ok {
+		// Legacy frpc clients authenticate with frps auth.token only (no user /
+		// metadatas.token). frps validates auth.token BEFORE calling this plugin;
+		// when AllowLegacyTokenClients is enabled, allow anonymous token-only
+		// clients while still strictly enforcing per-user auth for any named user.
+		if user == "" && tok == "" && s.cfg.AllowLegacyTokenClients {
+			writePluginResp(w, false, "")
+			return
+		}
+		if _, ok := s.store.VerifyFrpcAuth(user, tok); !ok {
 			writePluginResp(w, true, "invalid frpdeck user or frpc token")
 			return
 		}
@@ -81,11 +90,16 @@ func (s *Server) handleFrpsPlugin(w http.ResponseWriter, r *http.Request) {
 			writePluginResp(w, true, "invalid newproxy content")
 			return
 		}
+		user := strings.TrimSpace(c.User.User)
 		tok := ""
 		if c.User.Metas != nil {
-			tok = c.User.Metas["token"]
+			tok = strings.TrimSpace(c.User.Metas["token"])
 		}
-		u, ok := s.store.VerifyFrpcAuth(c.User.User, tok)
+		if user == "" && tok == "" && s.cfg.AllowLegacyTokenClients {
+			writePluginResp(w, false, "")
+			return
+		}
+		u, ok := s.store.VerifyFrpcAuth(user, tok)
 		if !ok {
 			writePluginResp(w, true, "user disabled or token revoked")
 			return

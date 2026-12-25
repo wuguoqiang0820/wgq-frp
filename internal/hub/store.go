@@ -33,7 +33,6 @@ const (
 )
 
 var (
-	ErrInvalidKey     = errors.New("注册 Key 无效")
 	ErrUserExists     = errors.New("用户名已存在")
 	ErrInvalidCreds   = errors.New("用户名或密码错误")
 	ErrUserDisabled   = errors.New("该账号已被管理员停用")
@@ -88,13 +87,12 @@ type Session struct {
 }
 
 type hubState struct {
-	Version     int        `json:"version"`
-	RegisterKey string     `json:"registerKey"` // encrypted at rest
-	Users       []*User    `json:"users"`
-	Sessions    []*Session `json:"sessions"`
+	Version  int        `json:"version"`
+	Users    []*User    `json:"users"`
+	Sessions []*Session `json:"sessions"`
 }
 
-// HubStore persists hub accounts, sessions, and registration key encrypted at rest.
+// HubStore persists hub accounts and sessions encrypted at rest.
 type HubStore struct {
 	dir    string
 	key    []byte
@@ -102,9 +100,7 @@ type HubStore struct {
 }
 
 // OpenStore opens (or initializes) the encrypted hub state directory.
-// If initRegisterKey is non-empty and no state exists yet, it seeds the key;
-// otherwise a fresh cryptographically random registerKey is generated.
-func OpenStore(dir, initRegisterKey string) (*HubStore, error) {
+func OpenStore(dir string) (*HubStore, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -118,30 +114,12 @@ func OpenStore(dir, initRegisterKey string) (*HubStore, error) {
 		return nil, err
 	}
 	hs := &HubStore{dir: dir, key: masterKey}
-	err = hs.update(func(st *hubState) error {
-		if st.RegisterKey == "" {
-			rk := strings.TrimSpace(initRegisterKey)
-			if rk == "" {
-				rk = GenerateRegisterKey()
-			}
-			enc, err := hs.encrypt(rk)
-			if err != nil {
-				return err
-			}
-			st.RegisterKey = enc
+	if _, err := os.Stat(hs.statePath()); errors.Is(err, os.ErrNotExist) {
+		if err := hs.update(func(st *hubState) error { return nil }); err != nil {
+			return nil, err
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
 	return hs, nil
-}
-
-func GenerateRegisterKey() string {
-	buf := make([]byte, 24)
-	_, _ = io.ReadFull(rand.Reader, buf)
-	return "fdk_" + base64.RawURLEncoding.EncodeToString(buf)
 }
 
 func randomSecret(n int) string {
@@ -179,48 +157,45 @@ func (s *HubStore) UserCount() (int, error) {
 	return n, err
 }
 
-// Register creates a new user using the reusable registerKey.
-// The very first registered account automatically receives RoleAdmin; all
-// subsequent accounts receive RoleUser.
-func (s *HubStore) Register(registerKey, username, password string) (PublicUser, string, string, error) {
+// CreateUser registers a new account directly in the local HubStore (invoked
+// over SSH by `frpdeck hub register`). The first registered account always
+// becomes RoleAdmin; subsequent accounts default to RoleUser unless role is
+// explicitly requested ("admin" or "user").
+func (s *HubStore) CreateUser(username, password, requestedRole string) (PublicUser, string, error) {
 	username = strings.TrimSpace(username)
 	if !usernameRe.MatchString(username) {
-		return PublicUser{}, "", "", fmt.Errorf("%w: 用户名需为 2-32 位字母、数字、点、下划线或连字符，且以字母或数字开头", ErrInvalidRequest)
+		return PublicUser{}, "", fmt.Errorf("%w: 用户名需为 2-32 位字母、数字、点、下划线或连字符，且以字母或数字开头", ErrInvalidRequest)
 	}
 	if len(password) < 6 || len(password) > 128 {
-		return PublicUser{}, "", "", fmt.Errorf("%w: 密码长度需在 6-128 位之间", ErrInvalidRequest)
+		return PublicUser{}, "", fmt.Errorf("%w: 密码长度需在 6-128 位之间", ErrInvalidRequest)
 	}
-	registerKey = strings.TrimSpace(registerKey)
-	if registerKey == "" {
-		return PublicUser{}, "", "", ErrInvalidKey
+	requestedRole = strings.TrimSpace(strings.ToLower(requestedRole))
+	if requestedRole != "" && requestedRole != RoleAdmin && requestedRole != RoleUser {
+		return PublicUser{}, "", fmt.Errorf("%w: 角色仅支持 admin 或 user", ErrInvalidRequest)
 	}
 
 	pwHash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
-		return PublicUser{}, "", "", err
+		return PublicUser{}, "", err
 	}
 
 	var outUser PublicUser
-	var sessionTok string
 	var frpcTok string
 
 	err = s.update(func(st *hubState) error {
-		storedKey, err := s.decrypt(st.RegisterKey)
-		if err != nil {
-			return err
-		}
-		if subtle.ConstantTimeCompare([]byte(storedKey), []byte(registerKey)) != 1 {
-			return ErrInvalidKey
-		}
 		for _, u := range st.Users {
 			if strings.EqualFold(u.Username, username) {
 				return ErrUserExists
 			}
 		}
 
-		role := RoleUser
-		if len(st.Users) == 0 {
-			role = RoleAdmin
+		role := requestedRole
+		if role == "" {
+			if len(st.Users) == 0 {
+				role = RoleAdmin
+			} else {
+				role = RoleUser
+			}
 		}
 		frpcTok = randomSecret(24)
 		encFrpc, err := s.encrypt(frpcTok)
@@ -238,21 +213,13 @@ func (s *HubStore) Register(registerKey, username, password string) (PublicUser,
 			UpdatedAt:    now,
 		}
 		st.Users = append(st.Users, u)
-
-		sessionTok = randomSecret(32)
-		st.Sessions = append(pruneExpiredSessions(st.Sessions, now), &Session{
-			TokenHash: hashToken(sessionTok),
-			UserID:    u.ID,
-			CreatedAt: now,
-			ExpiresAt: now.Add(sessionTTL),
-		})
 		outUser = u.Public()
 		return nil
 	})
 	if err != nil {
-		return PublicUser{}, "", "", err
+		return PublicUser{}, "", err
 	}
-	return outUser, sessionTok, frpcTok, nil
+	return outUser, frpcTok, nil
 }
 
 // Login authenticates username/password and issues a new persistent bearer token.
@@ -554,31 +521,6 @@ func (s *HubStore) DeleteUser(actorID, targetID string) error {
 		st.Sessions = revokeUserSessions(st.Sessions, targetID, time.Now().UTC())
 		return nil
 	})
-}
-
-// GetRegisterKey returns the current reusable registration key (admin only).
-func (s *HubStore) GetRegisterKey() (string, error) {
-	var rk string
-	err := s.read(func(st *hubState) error {
-		var err error
-		rk, err = s.decrypt(st.RegisterKey)
-		return err
-	})
-	return rk, err
-}
-
-// RotateRegisterKey replaces the registration key with a fresh random key (admin only).
-func (s *HubStore) RotateRegisterKey() (string, error) {
-	rk := GenerateRegisterKey()
-	enc, err := s.encrypt(rk)
-	if err != nil {
-		return "", err
-	}
-	err = s.update(func(st *hubState) error {
-		st.RegisterKey = enc
-		return nil
-	})
-	return rk, err
 }
 
 func findUserByID(users []*User, id string) *User {

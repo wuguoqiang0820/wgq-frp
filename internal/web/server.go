@@ -17,6 +17,7 @@ import (
 
 	"frpdeck/internal/app"
 	"frpdeck/internal/deploy"
+	"frpdeck/internal/embedded"
 	"frpdeck/internal/sshx"
 	"frpdeck/internal/store"
 )
@@ -178,11 +179,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/settings", a(s.handleGetSettings))
 	s.mux.HandleFunc("PUT /api/v1/settings", a(s.handlePutSettings))
 
-	// SSH deploy, uninstall & jobs
+	// SSH deploy, uninstall, local backups & jobs
 	s.mux.HandleFunc("POST /api/v1/deploy/test-ssh", a(s.handleTestSSH))
 	s.mux.HandleFunc("POST /api/v1/ssh/key-info", a(s.handleKeyInfo))
 	s.mux.HandleFunc("POST /api/v1/deploy/server", a(s.handleDeployServer))
 	s.mux.HandleFunc("POST /api/v1/deploy/uninstall", a(s.handleUninstallServer))
+	s.mux.HandleFunc("GET /api/v1/backups", a(s.handleListBackups))
+	s.mux.HandleFunc("POST /api/v1/backups/import", a(s.handleImportBackup))
+	s.mux.HandleFunc("GET /api/v1/backups/{id}", a(s.handleGetBackup))
+	s.mux.HandleFunc("GET /api/v1/backups/{id}/export", a(s.handleExportBackup))
+	s.mux.HandleFunc("DELETE /api/v1/backups/{id}", a(s.handleDeleteBackup))
 	s.mux.HandleFunc("GET /api/v1/deploy/jobs/{id}", a(s.handleGetJob))
 	s.mux.HandleFunc("GET /api/v1/deploy/jobs/{id}/stream", a(s.handleStreamJob))
 
@@ -213,8 +219,6 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/hub/users", a(s.handleHubListUsers))
 	s.mux.HandleFunc("PUT /api/v1/nodes/{id}/hub/users/{uid}", a(s.handleHubUpdateUser))
 	s.mux.HandleFunc("DELETE /api/v1/nodes/{id}/hub/users/{uid}", a(s.handleHubDeleteUser))
-	s.mux.HandleFunc("GET /api/v1/nodes/{id}/hub/register-key", a(s.handleHubGetRegisterKey))
-	s.mux.HandleFunc("POST /api/v1/nodes/{id}/hub/register-key/rotate", a(s.handleHubRotateRegisterKey))
 
 	// Clients (built-in frpc + local systemd service)
 	s.mux.HandleFunc("GET /api/v1/clients", a(s.handleListClients))
@@ -327,7 +331,11 @@ func checkSameOriginCSRF(r *http.Request) error {
 // ---------- Auth & Settings ----------
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeOK(w, map[string]any{"status": "ok", "time": time.Now().Format(time.RFC3339)})
+	writeOK(w, map[string]any{
+		"status":   "ok",
+		"time":     time.Now().Format(time.RFC3339),
+		"embedded": embedded.Info(),
+	})
 }
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
@@ -598,6 +606,68 @@ func (s *Server) handleUninstallServer(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, map[string]any{"jobId": job.ID, "status": "running"})
 }
 
+func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
+	list, err := s.App.ListBackups()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, list)
+}
+
+func (s *Server) handleGetBackup(w http.ResponseWriter, r *http.Request) {
+	detail, err := s.App.GetBackupDetail(r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, detail)
+}
+
+func (s *Server) handleExportBackup(w http.ResponseWriter, r *http.Request) {
+	pb, err := s.App.ExportBackup(r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	data, err := json.MarshalIndent(pb, "", "  ")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	safeHost := strings.NewReplacer(":", "-", "/", "-", "\\", "-", " ", "_").Replace(pb.SourceHost)
+	if safeHost == "" {
+		safeHost = "server"
+	}
+	fname := fmt.Sprintf("frpdeck-backup-%s-%s.json", safeHost, pb.CreatedAt.Format("20060102-150405"))
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fname))
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleImportBackup(w http.ResponseWriter, r *http.Request) {
+	var req app.ImportBackupRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	view, err := s.App.ImportBackup(req)
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, view)
+}
+
+func (s *Server) handleDeleteBackup(w http.ResponseWriter, r *http.Request) {
+	deleted, err := s.App.DeleteBackup(r.PathValue("id"))
+	if err != nil {
+		writeAppErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"deleted": true, "backup": deleted})
+}
+
 func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	s.jobsMu.Lock()
@@ -838,17 +908,21 @@ func (s *Server) handleNodeProbe(w http.ResponseWriter, r *http.Request) {
 // ---------- Remote Hub Account & Admin Handlers ----------
 
 func (s *Server) handleHubRegister(w http.ResponseWriter, r *http.Request) {
-	var req app.HubRegisterRequest
+	var req deploy.SSHRegisterRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	view, authRes, err := s.App.HubRegisterNode(r.Context(), req)
+	res, err := s.App.HubSSHRegisterNode(r.Context(), req)
 	if err != nil {
+		if sshx.IsKeyError(err) {
+			writeKeyErr(w, err, sshx.KeyInfo{})
+			return
+		}
 		writeAppErr(w, err)
 		return
 	}
-	writeOK(w, map[string]any{"node": view, "user": authRes.User})
+	writeOK(w, res)
 }
 
 func (s *Server) handleHubLogin(w http.ResponseWriter, r *http.Request) {
@@ -940,24 +1014,6 @@ func (s *Server) handleHubDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeOK(w, map[string]any{"deleted": true})
-}
-
-func (s *Server) handleHubGetRegisterKey(w http.ResponseWriter, r *http.Request) {
-	rk, err := s.App.HubGetRegisterKey(r.Context(), r.PathValue("id"))
-	if err != nil {
-		writeAppErr(w, err)
-		return
-	}
-	writeOK(w, map[string]any{"registerKey": rk})
-}
-
-func (s *Server) handleHubRotateRegisterKey(w http.ResponseWriter, r *http.Request) {
-	rk, err := s.App.HubRotateRegisterKey(r.Context(), r.PathValue("id"))
-	if err != nil {
-		writeAppErr(w, err)
-		return
-	}
-	writeOK(w, map[string]any{"registerKey": rk})
 }
 
 // ---------- Clients ----------

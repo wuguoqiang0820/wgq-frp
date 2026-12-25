@@ -154,12 +154,44 @@ type Settings struct {
 	Mirror     string `json:"mirror"`
 }
 
+// ServerBackup holds an encrypted local snapshot of a remote frps + frpdeck-hub
+// deployment captured automatically prior to SSH uninstall. It allows cleanly
+// wiping the remote server while restoring the exact config and accounts later
+// on the same server or a brand-new server.
+type ServerBackup struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	SourceHost  string    `json:"sourceHost"`
+	ServiceName string    `json:"serviceName"`
+	InstallDir  string    `json:"installDir"`
+	FrpVersion  string    `json:"frpVersion,omitempty"`
+	BindPort    int       `json:"bindPort"`
+	HubEnabled  bool      `json:"hubEnabled"`
+	HubPort     int       `json:"hubPort,omitempty"`
+	DashPort    int       `json:"dashboardPort,omitempty"`
+	PluginPort  int       `json:"pluginPort,omitempty"`
+	AllowPorts  string    `json:"allowPorts,omitempty"`
+	UserCount   int       `json:"userCount,omitempty"`
+	HubCertFP   string    `json:"hubCertFingerprint,omitempty"`
+
+	// Encrypted snapshot payloads (AES-256-GCM via Store.Encrypt).
+	FrpsTOML     Secret `json:"frpsToml"`
+	HubConfig    Secret `json:"hubConfig,omitempty"`
+	HubState     Secret `json:"hubState,omitempty"`
+	HubMasterKey Secret `json:"hubMasterKey,omitempty"`
+	HubTLSCert   Secret `json:"hubTlsCert,omitempty"`
+	HubTLSKey    Secret `json:"hubTlsKey,omitempty"`
+
+	CreatedAt time.Time `json:"createdAt"`
+}
+
 type State struct {
-	Version           int       `json:"version"`
-	Nodes             []*Node   `json:"nodes"`
-	Clients           []*Client `json:"clients"`
-	AdminPasswordHash string    `json:"adminPasswordHash,omitempty"`
-	Settings          Settings  `json:"settings"`
+	Version           int             `json:"version"`
+	Nodes             []*Node         `json:"nodes"`
+	Clients           []*Client       `json:"clients"`
+	Backups           []*ServerBackup `json:"backups,omitempty"`
+	AdminPasswordHash string          `json:"adminPasswordHash,omitempty"`
+	Settings          Settings        `json:"settings"`
 }
 
 type Store struct {
@@ -282,6 +314,9 @@ func (s *Store) load() (*State, error) {
 	}
 	if st.Clients == nil {
 		st.Clients = []*Client{}
+	}
+	if st.Backups == nil {
+		st.Backups = []*ServerBackup{}
 	}
 	return &st, nil
 }

@@ -19,11 +19,16 @@ frpdeck 没法在保存节点和客户端的机器上运行时，但能访问它
 | `GET /api/v1/health` | 不需要 token：看服务在不在 |
 | `POST /api/v1/ssh/key-info` | `server key-info`；请求体 `{"key": "...", "passphrase": "..."}` |
 | `POST /api/v1/deploy/test-ssh` | `server scan` / `server test-ssh` |
-| `POST /api/v1/deploy/server` | `server deploy`；带 `"async": true` 时响应里有 `jobId` |
-| `POST /api/v1/deploy/uninstall` | `server uninstall`；必须提供 SSH 凭证卸载回收远程 frps 与 frpdeck-hub，支持 `"async": true` |
+| `POST /api/v1/deploy/server` | `server deploy`；带 `"async": true` 时响应里有 `jobId`，带 `"backupId"` 可从本机备份原样恢复 |
+| `POST /api/v1/deploy/uninstall` | `server uninstall`；必须提供 SSH 凭证卸载回收远程 frps 与 frpdeck-hub，默认卸载前自动加密备份到本机，支持 `"async": true` |
+| `GET /api/v1/backups` | `server backups list`；列出本机加密保存的服务端配置与账号备份 |
+| `POST /api/v1/backups/import` | `server backups import`；导入 `.json` 备份包或 `frps.toml` 文件到本机备份列表 |
+| `GET /api/v1/backups/{id}` | `server backups show`；查看备份元数据与解密后的 `frps.toml` |
+| `GET /api/v1/backups/{id}/export` | `server backups export`；导出便携 `.json` 备份文件（可跨电脑恢复到新服务器） |
+| `DELETE /api/v1/backups/{id}` | `server backups delete`；删除指定的本机配置备份 |
 | `GET /api/v1/deploy/jobs/{id}` | 那个任务的 `status`、`logs`、`result`、`error`、`details` |
 | `GET /api/v1/deploy/jobs/{id}/stream` | 任务运行期间以 SSE 流式给出同样的内容 |
-| `POST /api/v1/hub/register` | `server register`；使用首次部署返回的 Key 注册远程 Hub 账号（首号为管理员，后续为普通用户） |
+| `POST /api/v1/hub/register` | `server register`；通过 SSH 在远程服务器注册管理员 (`admin`) 或普通 (`user`) 账号并自动登录 |
 | `POST /api/v1/hub/login` | `server hub-login`；使用账号密码登录远程 Hub 接入 FRPC 与管理 |
 | `GET /api/v1/nodes` | `server list` |
 | `POST /api/v1/nodes/login` | `server login` |
@@ -45,8 +50,6 @@ frpdeck 没法在保存节点和客户端的机器上运行时，但能访问它
 | `GET /api/v1/nodes/{id}/hub/users` | `server users`；管理员查看远程 Hub 所有已注册账号 |
 | `PUT /api/v1/nodes/{id}/hub/users/{uid}` | 管理员修改远程 Hub 账号角色（`admin`/`user`）或启停状态 |
 | `DELETE /api/v1/nodes/{id}/hub/users/{uid}` | 管理员删除远程 Hub 账号 |
-| `GET /api/v1/nodes/{id}/hub/register-key` | `server register-key`；管理员查看远程 Hub 可复用注册 Key |
-| `POST /api/v1/nodes/{id}/hub/register-key/rotate` | `server register-key --rotate`；管理员重置新的注册 Key |
 | `GET /api/v1/clients` | `client list` |
 | `POST /api/v1/clients` | `client create` |
 | `GET /api/v1/clients/{id}` | `client status` |

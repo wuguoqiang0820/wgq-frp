@@ -29,11 +29,16 @@ type UninstallRequest struct {
 
 	ServiceName string `json:"serviceName,omitempty"` // optional override; auto-discovered if empty
 	InstallDir  string `json:"installDir,omitempty"`  // optional override; auto-discovered if empty
+	SkipBackup  bool   `json:"skipBackup,omitempty"`  // default false: automatically backs up config & Hub accounts locally before wiping remote host
+	BackupName  string `json:"backupName,omitempty"`  // optional custom label for the local backup snapshot
 }
 
 type UninstallResult struct {
 	Host             string   `json:"host"`
 	Found            bool     `json:"found"`
+	BackupID         string   `json:"backupId,omitempty"`
+	BackupName       string   `json:"backupName,omitempty"`
+	BackupUserCount  int      `json:"backupUserCount,omitempty"`
 	RemovedUnits     []string `json:"removedUnits"`
 	RemovedDirs      []string `json:"removedDirs"`
 	RemovedLocalNode bool     `json:"removedLocalNode,omitempty"`
@@ -121,6 +126,7 @@ func uninstallConnected(ctx context.Context, st *store.Store, sshc remoteExec, r
 
 	unitSet := map[string]bool{}
 	dirSet := map[string]bool{}
+	fileSet := map[string]bool{}
 
 	addUnit := func(name string) {
 		name = strings.TrimSpace(name)
@@ -140,6 +146,13 @@ func uninstallConnected(ctx context.Context, st *store.Store, sshc remoteExec, r
 		if validateInstallDir(dir) == nil {
 			dirSet[dir] = true
 		}
+	}
+	addSafeFile := func(path string) {
+		path = filepath.Clean(strings.TrimSpace(path))
+		if !filepath.IsAbs(path) || path == "/" {
+			return
+		}
+		fileSet[path] = true
 	}
 
 	if req.ServiceName != "" {
@@ -182,14 +195,18 @@ func uninstallConnected(ctx context.Context, st *store.Store, sshc remoteExec, r
 			}
 		}
 		for _, f := range scan.Files {
-			if f.Kind == "dir" && strings.Contains(strings.ToLower(filepath.Base(f.Path)), "frpdeck") {
+			base := strings.ToLower(filepath.Base(f.Path))
+			if f.Kind == "dir" && (strings.Contains(base, "frpdeck") || (f.FRPS && (base == "frps" || base == "frp"))) {
 				addSafeDir(f.Path)
+			}
+			if f.Kind == "bin" && f.FRPS {
+				addSafeFile(f.Path)
 			}
 		}
 	}
 
 	// If probe found nothing at all and caller gave no explicit overrides, check if default install exists.
-	foundAnything := len(unitSet) > 0 || len(dirSet) > 0
+	foundAnything := len(unitSet) > 0 || len(dirSet) > 0 || len(fileSet) > 0
 	if !foundAnything {
 		logf("[3/4] 未检测到目标机上存在已部署的 frps 或 frpdeck-hub 服务")
 		removedLocal := removeLocalNodesForHost(st, req.NodeID, req.Host)
@@ -216,30 +233,69 @@ func uninstallConnected(ctx context.Context, st *store.Store, sshc remoteExec, r
 	}
 	sort.Strings(dirs)
 
-	logf("[3/4] 停止并移除远程服务 (%s) 与目录 (%s) ...", strings.Join(units, ", "), strings.Join(dirs, ", "))
-	var cmds []string
-	for _, u := range units {
-		cmds = append(cmds,
-			fmt.Sprintf("systemctl disable --now %s.service 2>/dev/null || true", u),
-			fmt.Sprintf("rm -f /etc/systemd/system/%s.service", u),
-		)
+	extraFiles := make([]string, 0, len(fileSet))
+	for fp := range fileSet {
+		covered := false
+		for _, d := range dirs {
+			if strings.HasPrefix(fp, d+"/") {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			extraFiles = append(extraFiles, fp)
+		}
 	}
-	cmds = append(cmds, "systemctl daemon-reload 2>/dev/null || true")
-	// Kill any lingering processes from the install directories before wiping them.
-	for _, d := range dirs {
-		cmds = append(cmds,
-			fmt.Sprintf("pkill -f %s 2>/dev/null || true", sq(d+"/")),
-			fmt.Sprintf("rm -rf %s", sq(d)),
-		)
-	}
-	cmds = append(cmds, "echo UNINSTALL_OK")
+	sort.Strings(extraFiles)
 
-	res, err := sshc.RunSudo(ctx, strings.Join(cmds, "; "), req.SudoPassword)
+	// Automatically capture an encrypted local backup of frps.toml + Hub state/certs
+	// before wiping the remote server so redeploying on the same or a new server can
+	// restore the exact original configuration and accounts.
+	var backupID, backupName string
+	var backupUsers int
+	if !req.SkipBackup && st != nil && len(dirs) > 0 {
+		primaryDir := dirs[0]
+		primarySvc := req.ServiceName
+		primaryCfg := ""
+		if scan != nil {
+			for _, u := range scan.Units {
+				if u.FRPS && u.Scope == "system" {
+					if primarySvc == "" {
+						primarySvc = strings.TrimSuffix(u.Name, ".service")
+					}
+					if u.Config != "" && primaryCfg == "" {
+						primaryCfg = u.Config
+					}
+				}
+			}
+		}
+		if primarySvc == "" && len(units) > 0 {
+			for _, u := range units {
+				if !strings.HasSuffix(u, "-hub") {
+					primarySvc = u
+					break
+				}
+			}
+		}
+		logf("[2.5/4] 卸载前自动加密备份远端配置与账号数据到本机 ...")
+		bak, berr := captureRemoteBackup(ctx, st, sshc, req.Host, primarySvc, primaryDir, primaryCfg, req.BackupName, req.SudoPassword, logf)
+		if berr != nil {
+			logf("      警告: 自动备份失败 (%v)，继续执行卸载", berr)
+		} else if bak != nil {
+			backupID = bak.ID
+			backupName = bak.Name
+			backupUsers = bak.UserCount
+		}
+	}
+
+	logf("[3/4] 停止并移除远程服务 (%s) 与目录 (%s) ...", strings.Join(units, ", "), strings.Join(dirs, ", "))
+	script := buildUninstallScript(units, dirs, extraFiles)
+	res, err := sshc.RunSudo(ctx, script, req.SudoPassword)
 	if err != nil {
 		return nil, fmt.Errorf("远程卸载执行失败: %w", err)
 	}
 	if !res.OK() || !strings.Contains(res.Stdout, "UNINSTALL_OK") {
-		return nil, fmt.Errorf("远程卸载未完全成功: %s", res.Output())
+		return nil, fmt.Errorf("远程卸载未完全成功 (exit=%d): %s", res.ExitCode, res.Output())
 	}
 
 	// Brief pause & verification that services are gone.
@@ -256,11 +312,66 @@ func uninstallConnected(ctx context.Context, st *store.Store, sshc remoteExec, r
 	return &UninstallResult{
 		Host:             req.Host,
 		Found:            true,
+		BackupID:         backupID,
+		BackupName:       backupName,
+		BackupUserCount:  backupUsers,
 		RemovedUnits:     units,
 		RemovedDirs:      dirs,
 		RemovedLocalNode: removedLocal,
 		Logs:             lg.logs,
 	}, nil
+}
+
+func buildUninstallScript(units, dirs, extraFiles []string) string {
+	var b strings.Builder
+	for _, u := range units {
+		fmt.Fprintf(&b, "systemctl disable --now %s.service 2>/dev/null || true\n", u)
+		fmt.Fprintf(&b, "rm -f /etc/systemd/system/%s.service\n", u)
+	}
+	if len(units) > 0 {
+		b.WriteString("systemctl daemon-reload 2>/dev/null || true\n")
+	}
+	// Safely terminate lingering processes whose executable path (/proc/<pid>/exe)
+	// lives inside the target install dir or matches an exact frps binary path.
+	// Never use `pkill -f <dir>` because the running shell's own cmdline contains <dir>!
+	if len(dirs) > 0 || len(extraFiles) > 0 {
+		var patterns []string
+		for _, d := range dirs {
+			patterns = append(patterns, sq(strings.TrimRight(d, "/")+"/")+"*")
+		}
+		for _, f := range extraFiles {
+			patterns = append(patterns, sq(f))
+		}
+		patExpr := strings.Join(patterns, "|")
+		fmt.Fprintf(&b, `_killed=""
+for _p in /proc/[0-9]*; do
+  _pid=${_p#/proc/}
+  [ "$_pid" = "$$" ] || [ "$_pid" = "$PPID" ] && continue
+  _exe=$(readlink "$_p/exe" 2>/dev/null || true)
+  _exe=${_exe%% (deleted)}
+  case "$_exe" in
+    %s)
+      kill -TERM "$_pid" 2>/dev/null || true
+      _killed="$_killed $_pid"
+    ;;
+  esac
+done
+if [ -n "$_killed" ]; then
+  sleep 0.3
+  for _pid in $_killed; do
+    kill -KILL "$_pid" 2>/dev/null || true
+  done
+fi
+`, patExpr)
+	}
+	for _, d := range dirs {
+		fmt.Fprintf(&b, "rm -rf %s\n", sq(d))
+	}
+	for _, f := range extraFiles {
+		fmt.Fprintf(&b, "rm -f %s\n", sq(f))
+	}
+	b.WriteString("echo UNINSTALL_OK\n")
+	return b.String()
 }
 
 func removeLocalNodesForHost(st *store.Store, nodeID, host string) bool {

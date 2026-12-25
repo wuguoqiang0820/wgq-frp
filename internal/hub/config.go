@@ -1,11 +1,12 @@
 // Package hub implements the remote frpdeck-hub control plane daemon that runs
-// alongside frps on deployed Linux servers. It provides reusable registration
-// key onboarding (first user = admin, subsequent users = standard user),
-// username/password login, per-user frps HTTP plugin authentication, RBAC
-// management of frps, and a TOFU TLS client for frpdeck desktop/web clients.
+// alongside frps on deployed Linux servers. Accounts are registered locally
+// over SSH (first user = admin, subsequent users = standard user by default),
+// after which any computer logs in with username/password over HTTPS (TOFU TLS)
+// for per-user frps HTTP plugin authentication and RBAC management of frps.
 //
-// By design, frpdeck-hub NEVER exposes an uninstall endpoint: reclaiming or
-// removing a deployed remote server always requires SSH authentication.
+// By design, frpdeck-hub NEVER exposes public registration or uninstall
+// endpoints: deploying, registering accounts, and reclaiming a remote server
+// always require SSH access.
 package hub
 
 import (
@@ -30,8 +31,9 @@ type Config struct {
 	DataDir          string `json:"dataDir"`          // e.g. "/opt/frpdeck-frps/hub"
 	TLSCertFile      string `json:"tlsCertFile"`
 	TLSKeyFile       string `json:"tlsKeyFile"`
-	DisableTLS       bool   `json:"disableTls,omitempty"`
-	HostHint         string `json:"hostHint,omitempty"`
+	DisableTLS              bool   `json:"disableTls,omitempty"`
+	AllowLegacyTokenClients bool   `json:"allowLegacyTokenClients,omitempty"`
+	HostHint                string `json:"hostHint,omitempty"`
 
 	// Linked local frps installation managed by this hub.
 	FrpsInstallDir    string `json:"frpsInstallDir"`
@@ -51,9 +53,6 @@ type Config struct {
 	FrpsSubdomainHost string `json:"frpsSubdomainHost,omitempty"`
 	FrpsAllowPorts    string `json:"frpsAllowPorts,omitempty"`
 	FrpsVersion       string `json:"frpsVersion,omitempty"`
-
-	// InitRegisterKey seeds the initial registration key on first startup only.
-	InitRegisterKey string `json:"initRegisterKey,omitempty"`
 }
 
 func (c *Config) ApplyDefaults() {

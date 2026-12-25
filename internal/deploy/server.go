@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"frpdeck/internal/embedded"
 	"frpdeck/internal/frp"
 	"frpdeck/internal/hub"
 	"frpdeck/internal/sshx"
@@ -60,14 +61,25 @@ type ServerRequest struct {
 	Force bool `json:"force,omitempty"`
 
 	// EnableHub deploys the companion frpdeck-hub control plane alongside frps so
-	// clients can register accounts with the returned RegisterKey and log in via
-	// username/password across multiple computers.
+	// accounts can be registered over SSH (admin or standard user) and any
+	// computer can log in via username/password over HTTPS.
 	EnableHub     bool   `json:"enableHub,omitempty"`
 	HubPort       int    `json:"hubPort,omitempty"`       // public management port (default 7500)
 	PluginPort    int    `json:"pluginPort,omitempty"`    // localhost-only frps plugin port (default hubPort+2)
 	HubBinPath    string `json:"hubBinPath,omitempty"`    // optional explicit Linux frpdeck binary path
 	HubBinaryURL  string `json:"hubBinaryUrl,omitempty"`  // optional Linux frpdeck download URL template
-	DisableHubTLS bool   `json:"disableHubTls,omitempty"` // default false (self-signed HTTPS on by default)
+	DisableHubTLS           bool   `json:"disableHubTls,omitempty"` // default false (self-signed HTTPS on by default)
+	AllowLegacyTokenClients bool   `json:"allowLegacyTokenClients,omitempty"`
+
+	// Optional initial Hub account to register immediately over the same SSH
+	// deployment session (InitRole defaults to "admin" when empty).
+	InitUsername string `json:"initUsername,omitempty"`
+	InitPassword string `json:"initPassword,omitempty"`
+	InitRole     string `json:"initRole,omitempty"`
+
+	// BackupID restores a previously saved encrypted local ServerBackup (original
+	// frps.toml + Hub accounts/sessions/config, and TLS cert on same-host redeploy).
+	BackupID string `json:"backupId,omitempty"`
 
 	// NoRedeploy strictly forbids deploying onto a host that already has frps or
 	// frpdeck-hub installed, regardless of Force. Automatically enforced when
@@ -108,12 +120,14 @@ type ServerResult struct {
 	HealthNote    string   `json:"healthNote,omitempty"`
 	Local         bool     `json:"local,omitempty"` // deployed on the machine frpdeck itself runs on
 	// Hub control-plane outputs returned on first deployment.
-	HubEnabled         bool   `json:"hubEnabled,omitempty"`
-	HubURL             string `json:"hubUrl,omitempty"`
-	HubPort            int    `json:"hubPort,omitempty"`
-	HubServiceName     string `json:"hubServiceName,omitempty"`
-	HubCertFingerprint string `json:"hubCertFingerprint,omitempty"`
-	RegisterKey        string `json:"registerKey,omitempty"`
+	HubEnabled         bool            `json:"hubEnabled,omitempty"`
+	HubURL             string          `json:"hubUrl,omitempty"`
+	HubPort            int             `json:"hubPort,omitempty"`
+	HubServiceName     string          `json:"hubServiceName,omitempty"`
+	HubCertFingerprint string          `json:"hubCertFingerprint,omitempty"`
+	RegisteredUser     *hub.PublicUser `json:"registeredUser,omitempty"`
+	RestoredFromBackup string          `json:"restoredFromBackup,omitempty"`
+	RestoredUserCount  int             `json:"restoredUserCount,omitempty"`
 	// What the pre-deploy probe found on the target, and whether the deploy had to
 	// take over from an existing frps (BackupDir then holds the replaced files).
 	ScanSummary []string `json:"scanSummary,omitempty"`
@@ -153,8 +167,12 @@ func (r *ServerRequest) applyDefaults(st *store.Store) {
 			}
 		}
 		_, internalDash, pluginPort := resolveHubPorts(*r)
-		r.DashboardPort = internalDash
-		r.PluginPort = pluginPort
+		if r.BackupID == "" || r.DashboardPort == 0 {
+			r.DashboardPort = internalDash
+		}
+		if r.BackupID == "" || r.PluginPort == 0 {
+			r.PluginPort = pluginPort
+		}
 	} else if r.DashboardPort == 0 {
 		r.DashboardPort = 7500
 	}
@@ -324,6 +342,13 @@ func (l *deployLogger) logf(format string, args ...any) {
 // way, installs frps + systemd unit, verifies it, and stores the managed node
 // in the store. With req.Local it does the same on this machine, without SSH.
 func DeployServer(ctx context.Context, st *store.Store, req ServerRequest, emit func(line string)) (*ServerResult, error) {
+	if strings.TrimSpace(req.BackupID) != "" {
+		bak, err := LoadBackupForDeploy(st, req.BackupID)
+		if err != nil {
+			return nil, err
+		}
+		applyBackupToRequest(&req, bak)
+	}
 	req.applyDefaults(st)
 	lg := &deployLogger{emit: emit}
 
@@ -343,6 +368,16 @@ func DeployServer(ctx context.Context, st *store.Store, req ServerRequest, emit 
 		if err := frp.ValidateAllowPorts(req.AllowPorts); err != nil {
 			return nil, err
 		}
+	}
+	if strings.TrimSpace(req.InitUsername) != "" {
+		if len(req.InitPassword) < 6 {
+			return nil, errors.New("初始账号密码长度至少 6 位")
+		}
+		role := strings.TrimSpace(strings.ToLower(req.InitRole))
+		if role != "" && role != hub.RoleAdmin && role != hub.RoleUser {
+			return nil, errors.New("初始账号角色仅支持 admin 或 user")
+		}
+		req.InitRole = role
 	}
 
 	if req.Local {
@@ -374,6 +409,17 @@ func DeployServer(ctx context.Context, st *store.Store, req ServerRequest, emit 
 func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req *ServerRequest, lg *deployLogger) (res *ServerResult, err error) {
 	logf := lg.logf
 	forced, backupAt := false, ""
+	var restoreBak *DecryptedBackup
+	if strings.TrimSpace(req.BackupID) != "" {
+		var berr error
+		restoreBak, berr = LoadBackupForDeploy(st, req.BackupID)
+		if berr != nil {
+			return nil, berr
+		}
+		applyBackupToRequest(req, restoreBak)
+		req.applyDefaults(st)
+		logf("      已加载本地配置备份 %s (来源 %s, 含 %d 个 Hub 账号)", restoreBak.Meta.ID, restoreBak.Meta.SourceHost, restoreBak.Meta.UserCount)
+	}
 	// How the machine being deployed to is called in the log.
 	where := "目标机"
 	if req.Local {
@@ -501,17 +547,26 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 	}
 
 	logf("[4/8] 准备 frps 二进制 (版本=%s, %s/%s) ...", versionLabel(req.FrpVersion), goos, arch)
-	ar, err := frp.EnsureArchive(ctx, st.CacheDir(), req.FrpVersion, goos, arch, req.Mirror, func(f string, a ...any) {
-		logf("      "+f, a...)
-	})
-	if err != nil {
-		return nil, err
+	var frpsBin []byte
+	if b, ver, ok, berr := embedded.FRPS(goos, arch, req.FrpVersion); berr != nil {
+		return nil, fmt.Errorf("解压内置 frps 失败: %w", berr)
+	} else if ok {
+		frpsBin = b
+		req.FrpVersion = ver
+		logf("      使用程序内置的 frps v%s (%s/%s, %d KB)，无需临时下载", ver, goos, arch, len(frpsBin)/1024)
+	} else {
+		ar, err := frp.EnsureArchive(ctx, st.CacheDir(), req.FrpVersion, goos, arch, req.Mirror, func(f string, a ...any) {
+			logf("      "+f, a...)
+		})
+		if err != nil {
+			return nil, err
+		}
+		frpsBin, err = frp.ExtractBinary(ar.Path, goos, "frps")
+		if err != nil {
+			return nil, fmt.Errorf("解包 frps 失败: %w", err)
+		}
+		req.FrpVersion = ar.Version
 	}
-	frpsBin, err := frp.ExtractBinary(ar.Path, goos, "frps")
-	if err != nil {
-		return nil, fmt.Errorf("解包 frps 失败: %w", err)
-	}
-	req.FrpVersion = ar.Version
 
 	if req.Local {
 		logf("[5/8] 放置 frps (%d KB) 到 %s ...", len(frpsBin)/1024, req.InstallDir)
@@ -562,29 +617,46 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 	hubPort, internalDashPort, pluginPort := resolveHubPorts(*req)
 	if req.EnableHub {
 		dashAddr = "127.0.0.1"
-		req.DashboardPort = internalDashPort
-		req.PluginPort = pluginPort
-		pluginAddr = fmt.Sprintf("127.0.0.1:%d", pluginPort)
+		if restoreBak == nil || req.DashboardPort == 0 {
+			req.DashboardPort = internalDashPort
+		}
+		if restoreBak == nil || req.PluginPort == 0 {
+			req.PluginPort = pluginPort
+		}
+		pluginAddr = fmt.Sprintf("127.0.0.1:%d", req.PluginPort)
 	}
-	tomlContent, err := frp.RenderServerTOML(frp.ServerRenderOpts{
-		BindAddr:       "0.0.0.0",
-		BindPort:       req.BindPort,
-		Token:          req.Token,
-		DashboardAddr:  dashAddr,
-		DashboardPort:  req.DashboardPort,
-		DashboardUser:  req.DashboardUser,
-		DashboardPass:  req.DashboardPass,
-		TLSOnly:        req.TLSOnly,
-		VhostHTTPPort:  req.VhostHTTPPort,
-		VhostHTTPSPort: req.VhostHTTPSPort,
-		SubdomainHost:  req.SubdomainHost,
-		AllowPorts:     req.AllowPorts,
-		LogPath:        logPath,
-		HTTPPluginAddr: pluginAddr,
-		HTTPPluginPath: "/plugin",
-	})
-	if err != nil {
-		return nil, err
+	var tomlContent string
+	useVerbatimToml := restoreBak != nil && strings.TrimSpace(restoreBak.FrpsTOML) != "" && (restoreBak.HubConfig != nil || !req.EnableHub)
+	if useVerbatimToml {
+		tomlContent = restoreBak.FrpsTOML
+		if restoreBak.Meta.InstallDir != "" && restoreBak.Meta.InstallDir != req.InstallDir {
+			tomlContent = strings.ReplaceAll(tomlContent, restoreBak.Meta.InstallDir, req.InstallDir)
+		}
+		logf("      使用本地备份 (%s) 中的原 frps.toml 配置", restoreBak.Meta.ID)
+	} else {
+		if restoreBak != nil {
+			logf("      已从原 frps.toml 备份 (%s) 继承端口/Token/允许端口段等配置，并启用 frpdeck-hub 控制面", restoreBak.Meta.ID)
+		}
+		tomlContent, err = frp.RenderServerTOML(frp.ServerRenderOpts{
+			BindAddr:       "0.0.0.0",
+			BindPort:       req.BindPort,
+			Token:          req.Token,
+			DashboardAddr:  dashAddr,
+			DashboardPort:  req.DashboardPort,
+			DashboardUser:  req.DashboardUser,
+			DashboardPass:  req.DashboardPass,
+			TLSOnly:        req.TLSOnly,
+			VhostHTTPPort:  req.VhostHTTPPort,
+			VhostHTTPSPort: req.VhostHTTPSPort,
+			SubdomainHost:  req.SubdomainHost,
+			AllowPorts:     req.AllowPorts,
+			LogPath:        logPath,
+			HTTPPluginAddr: pluginAddr,
+			HTTPPluginPath: "/plugin",
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := sshc.WriteFile(ctx, cfgPath, []byte(tomlContent), 0o600, true, req.SudoPassword); err != nil {
 		return nil, fmt.Errorf("写入 frps.toml 失败: %w", err)
@@ -593,7 +665,9 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 		return nil, fmt.Errorf("远端 frps 配置校验失败: %v %s", err, res.Output())
 	}
 
-	var registerKey, hubURL, hubCertFP, hubSvcName string
+	var hubURL, hubCertFP, hubSvcName string
+	var registeredUser *hub.PublicUser
+	var hubBinPath, hubCfgPath string
 	if req.EnableHub {
 		hubSvcName = hub.HubServiceName(req.ServiceName)
 		logf("      准备并部署伴生控制服务 %s (%s/%s, 端口 %d) ...", hubSvcName, goos, arch, hubPort)
@@ -601,7 +675,7 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 		if err != nil {
 			return nil, err
 		}
-		hubBinPath := filepath.Join(req.InstallDir, "frpdeck")
+		hubBinPath = filepath.Join(req.InstallDir, "frpdeck")
 		tmpHubBin := fmt.Sprintf("/tmp/frpdeck-hub-%d", time.Now().UnixNano())
 		if err := sshc.Upload(ctx, bytes.NewReader(hubBin), tmpHubBin, 0o755); err != nil {
 			return nil, fmt.Errorf("上传 frpdeck Hub 二进制失败: %w", err)
@@ -617,35 +691,57 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 			return nil, fmt.Errorf("安装 frpdeck Hub 二进制失败: %v %s", err, res.Output())
 		}
 
-		registerKey = hub.GenerateRegisterKey()
 		hubDataDir := filepath.Join(req.InstallDir, "hub")
-		hubCfgPath := filepath.Join(hubDataDir, "hub.json")
-		hubCfg := hub.Config{
-			ListenAddr:        fmt.Sprintf("0.0.0.0:%d", hubPort),
-			PluginListenAddr:  pluginAddr,
-			DataDir:           hubDataDir,
-			TLSCertFile:       filepath.Join(hubDataDir, "tls.crt"),
-			TLSKeyFile:        filepath.Join(hubDataDir, "tls.key"),
-			DisableTLS:        req.DisableHubTLS,
-			HostHint:          req.Host,
-			FrpsInstallDir:    req.InstallDir,
-			FrpsBinPath:       binPath,
-			FrpsConfigPath:    cfgPath,
-			FrpsLogPath:       logPath,
-			FrpsServiceName:   req.ServiceName,
-			FrpsDashAddr:      "127.0.0.1",
-			FrpsDashPort:      req.DashboardPort,
-			FrpsDashUser:      req.DashboardUser,
-			FrpsDashPass:      req.DashboardPass,
-			FrpsBindPort:      req.BindPort,
-			FrpsToken:         req.Token,
-			FrpsTLSOnly:       req.TLSOnly,
-			FrpsVhostHTTP:     req.VhostHTTPPort,
-			FrpsVhostHTTPS:    req.VhostHTTPSPort,
-			FrpsSubdomainHost: req.SubdomainHost,
-			FrpsAllowPorts:    req.AllowPorts,
-			FrpsVersion:       req.FrpVersion,
-			InitRegisterKey:   registerKey,
+		hubCfgPath = filepath.Join(hubDataDir, "hub.json")
+		var hubCfg hub.Config
+		if restoreBak != nil && restoreBak.HubConfig != nil {
+			hubCfg = *restoreBak.HubConfig
+			hubCfg.DataDir = hubDataDir
+			hubCfg.TLSCertFile = filepath.Join(hubDataDir, "tls.crt")
+			hubCfg.TLSKeyFile = filepath.Join(hubDataDir, "tls.key")
+			hubCfg.HostHint = req.Host
+			hubCfg.FrpsInstallDir = req.InstallDir
+			hubCfg.FrpsBinPath = binPath
+			hubCfg.FrpsConfigPath = cfgPath
+			hubCfg.FrpsLogPath = logPath
+			hubCfg.FrpsServiceName = req.ServiceName
+			hubCfg.FrpsVersion = req.FrpVersion
+			if req.AllowLegacyTokenClients {
+				hubCfg.AllowLegacyTokenClients = true
+			}
+			if _, pStr, perr := net.SplitHostPort(hubCfg.ListenAddr); perr == nil {
+				if p, cerr := strconv.Atoi(pStr); cerr == nil && p > 0 {
+					hubPort = p
+				}
+			}
+		} else {
+			hubCfg = hub.Config{
+				ListenAddr:        fmt.Sprintf("0.0.0.0:%d", hubPort),
+				PluginListenAddr:  pluginAddr,
+				DataDir:           hubDataDir,
+				TLSCertFile:             filepath.Join(hubDataDir, "tls.crt"),
+				TLSKeyFile:              filepath.Join(hubDataDir, "tls.key"),
+				DisableTLS:              req.DisableHubTLS,
+				AllowLegacyTokenClients: req.AllowLegacyTokenClients,
+				HostHint:                req.Host,
+				FrpsInstallDir:    req.InstallDir,
+				FrpsBinPath:       binPath,
+				FrpsConfigPath:    cfgPath,
+				FrpsLogPath:       logPath,
+				FrpsServiceName:   req.ServiceName,
+				FrpsDashAddr:      "127.0.0.1",
+				FrpsDashPort:      req.DashboardPort,
+				FrpsDashUser:      req.DashboardUser,
+				FrpsDashPass:      req.DashboardPass,
+				FrpsBindPort:      req.BindPort,
+				FrpsToken:         req.Token,
+				FrpsTLSOnly:       req.TLSOnly,
+				FrpsVhostHTTP:     req.VhostHTTPPort,
+				FrpsVhostHTTPS:    req.VhostHTTPSPort,
+				FrpsSubdomainHost: req.SubdomainHost,
+				FrpsAllowPorts:    req.AllowPorts,
+				FrpsVersion:       req.FrpVersion,
+			}
 		}
 		hubCfgBytes, err := json.MarshalIndent(hubCfg, "", "  ")
 		if err != nil {
@@ -653,6 +749,32 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 		}
 		if err := sshc.WriteFile(ctx, hubCfgPath, hubCfgBytes, 0o600, true, req.SudoPassword); err != nil {
 			return nil, fmt.Errorf("写入 hub.json 失败: %w", err)
+		}
+
+		// Restore encrypted Hub accounts/sessions & master key from local backup.
+		if restoreBak != nil {
+			if restoreBak.HubMasterKey != "" {
+				if err := sshc.WriteFile(ctx, filepath.Join(hubDataDir, "hub.key"), []byte(restoreBak.HubMasterKey), 0o600, true, req.SudoPassword); err != nil {
+					return nil, fmt.Errorf("恢复 hub.key 失败: %w", err)
+				}
+			}
+			if restoreBak.HubStateRaw != "" {
+				if err := sshc.WriteFile(ctx, filepath.Join(hubDataDir, "hub-state.json"), []byte(restoreBak.HubStateRaw), 0o600, true, req.SudoPassword); err != nil {
+					return nil, fmt.Errorf("恢复 hub-state.json 失败: %w", err)
+				}
+			}
+			sameHost := strings.EqualFold(strings.TrimSpace(req.Host), strings.TrimSpace(restoreBak.Meta.SourceHost))
+			if sameHost && restoreBak.HubTLSCert != "" && restoreBak.HubTLSKey != "" {
+				if err := sshc.WriteFile(ctx, filepath.Join(hubDataDir, "tls.crt"), []byte(restoreBak.HubTLSCert), 0o644, true, req.SudoPassword); err != nil {
+					return nil, fmt.Errorf("恢复 tls.crt 失败: %w", err)
+				}
+				if err := sshc.WriteFile(ctx, filepath.Join(hubDataDir, "tls.key"), []byte(restoreBak.HubTLSKey), 0o600, true, req.SudoPassword); err != nil {
+					return nil, fmt.Errorf("恢复 tls.key 失败: %w", err)
+				}
+				logf("      同机恢复: 已原样还原 %d 个账号及原 TLS 证书指纹（其他电脑免重登自动恢复连接）", restoreBak.Meta.UserCount)
+			} else if restoreBak.HubStateRaw != "" {
+				logf("      跨机迁移恢复: 已原样还原 %d 个账号数据，将为新主机签发独立 TLS 证书", restoreBak.Meta.UserCount)
+			}
 		}
 
 		hubUnit := renderHubUnit(hubSvcName, hubBinPath, hubCfgPath, req.InstallDir)
@@ -686,6 +808,26 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 			scheme = "http"
 		}
 		hubURL = fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(req.Host, strconv.Itoa(hubPort)))
+
+		// If caller supplied an initial account during SSH deploy, register it immediately.
+		if strings.TrimSpace(req.InitUsername) != "" {
+			initRole := req.InitRole
+			if initRole == "" {
+				initRole = hub.RoleAdmin
+			}
+			logf("      正在通过 SSH 注册初始账号 %s (角色=%s) ...", req.InitUsername, initRole)
+			regRes, regErr := runRemoteHubRegister(ctx, sshc, req.Host, hubBinPath, hubCfgPath,
+				strings.TrimSpace(req.InitUsername), req.InitPassword, initRole, req.SudoPassword)
+			if regErr != nil {
+				return nil, fmt.Errorf("服务端已部署，但注册初始账号失败: %w", regErr)
+			}
+			u := regRes.User
+			registeredUser = &u
+			if hubCertFP == "" && regRes.HubCertFingerprint != "" {
+				hubCertFP = regRes.HubCertFingerprint
+			}
+			logf("      初始账号注册成功: %s (%s)", u.Username, u.Role)
+		}
 	}
 
 	logf("[7/8] 注册并启动 systemd 服务 %s.service ...", req.ServiceName)
@@ -744,8 +886,20 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 			}
 			time.Sleep(500 * time.Millisecond)
 		}
+		var initAuth *hub.AuthResult
 		if healthOK {
-			healthNote = "远程 Hub 控制接口与 frps 连通正常，请使用返回的 Key 注册首个管理员账号"
+			if registeredUser != nil && req.InitPassword != "" {
+				if authRes, loginErr := hc.Login(ctx, registeredUser.Username, req.InitPassword); loginErr == nil {
+					initAuth = authRes
+					healthNote = fmt.Sprintf("远程 Hub 与 frps 连通正常，已自动注册并登录账号 %s (%s)", registeredUser.Username, registeredUser.Role)
+				} else {
+					healthNote = fmt.Sprintf("远程 Hub 与 frps 连通正常，账号 %s 已注册，请使用账号密码登录", registeredUser.Username)
+				}
+			} else if restoreBak != nil {
+				healthNote = fmt.Sprintf("远程 Hub 与 frps 已从备份 (%s) 原样恢复（含 %d 个账号），原有账号可直接登录使用", restoreBak.Meta.ID, restoreBak.Meta.UserCount)
+			} else {
+				healthNote = "远程 Hub 控制接口与 frps 连通正常，请通过 SSH 注册管理员或普通账号后登录使用"
+			}
 			logf("      验收通过: %s", hubURL)
 		} else if strings.TrimSpace(hubLocalCheck.Stdout) == "OK" && strings.TrimSpace(localCheck.Stdout) == "OK" {
 			healthNote = fmt.Sprintf("frps 与 frpdeck-hub 已在%s正常运行，但本机无法直连 %s；请在云厂商安全组/防火墙放行端口: %s",
@@ -753,6 +907,55 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 			logf("      警告: %s", healthNote)
 		} else {
 			logf("      警告: 健康检查未通过: %s", healthNote)
+		}
+		if initAuth != nil {
+			node, err := upsertNodeFromDeploy(st, *req, cfgPath, hubURL, hubPort, hubSvcName, hubCertFP, initAuth)
+			if err != nil {
+				return nil, fmt.Errorf("部署成功但保存节点信息失败: %w", err)
+			}
+			var restoredFromID string
+			var restoredUsers int
+			if restoreBak != nil {
+				restoredFromID = restoreBak.Meta.ID
+				restoredUsers = restoreBak.Meta.UserCount
+			}
+			logf("部署完成！已注册并自动登录账号 %s (%s) (nodeId=%s)", registeredUser.Username, registeredUser.Role, node.ID)
+			return &ServerResult{
+				NodeID:             node.ID,
+				Name:               node.Name,
+				Host:               node.Host,
+				BindPort:           node.BindPort,
+				Token:              req.Token,
+				DashboardURL:       node.DashboardURL(),
+				DashboardPort:      node.DashboardPort,
+				DashboardUser:      node.DashboardUser,
+				DashboardPass:      req.DashboardPass,
+				VhostHTTP:          node.VhostHTTPPort,
+				VhostHTTPS:         node.VhostHTTPSPort,
+				SubdomainHost:      node.SubdomainHost,
+				AllowPorts:         node.AllowPorts,
+				FrpVersion:         node.FrpVersion,
+				ServiceName:        node.ServiceName,
+				ConfigPath:         node.ConfigPath,
+				PortsToOpen:        portsToOpen,
+				HealthOK:           healthOK,
+				HealthNote:         healthNote,
+				Local:              req.Local,
+				HubEnabled:         true,
+				HubURL:             hubURL,
+				HubPort:            hubPort,
+				HubServiceName:     hubSvcName,
+				HubCertFingerprint: hubCertFP,
+				RegisteredUser:     registeredUser,
+				RestoredFromBackup: restoredFromID,
+				RestoredUserCount:  restoredUsers,
+				ScanSummary:        scanSummary(scan),
+				Forced:             forced,
+				BackupDir:          backupAt,
+				InPlace:            scan != nil && scan.InPlace,
+				Coexisting:         scan != nil && scan.Coexisting,
+				Logs:               lg.logs,
+			}, nil
 		}
 	} else {
 		dashHostPort := net.JoinHostPort(req.Host, strconv.Itoa(req.DashboardPort))
@@ -789,14 +992,27 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 	}
 
 	// Persist node in store (update existing node if host+bindPort match).
-	node, err := upsertNodeFromDeploy(st, *req, cfgPath, hubURL, hubPort, hubSvcName, hubCertFP)
+	node, err := upsertNodeFromDeploy(st, *req, cfgPath, hubURL, hubPort, hubSvcName, hubCertFP, nil)
 	if err != nil {
 		return nil, fmt.Errorf("部署成功但保存节点信息失败: %w", err)
 	}
 	if req.EnableHub {
-		logf("部署完成！请妥善保存注册 Key，并用该 Key 注册首个管理员账号 (nodeId=%s)", node.ID)
+		if registeredUser != nil {
+			logf("部署完成！账号 %s (%s) 已注册，放行端口后即可用账密登录 (nodeId=%s)", registeredUser.Username, registeredUser.Role, node.ID)
+		} else if restoreBak != nil {
+			logf("部署完成！已从本地备份 %s 原样恢复配置与 %d 个账号，原有账号可直接用账密登录 (nodeId=%s)", restoreBak.Meta.ID, restoreBak.Meta.UserCount, node.ID)
+		} else {
+			logf("部署完成！可通过「SSH 注册账号」创建管理员或普通账号 (nodeId=%s)", node.ID)
+		}
 	} else {
 		logf("部署完成！节点已自动纳管 (id=%s)", node.ID)
+	}
+
+	var restoredFromID string
+	var restoredUsers int
+	if restoreBak != nil {
+		restoredFromID = restoreBak.Meta.ID
+		restoredUsers = restoreBak.Meta.UserCount
 	}
 
 	return &ServerResult{
@@ -825,7 +1041,9 @@ func deployConnected(ctx context.Context, st *store.Store, sshc remoteExec, req 
 		HubPort:            hubPort,
 		HubServiceName:     hubSvcName,
 		HubCertFingerprint: hubCertFP,
-		RegisterKey:        registerKey,
+		RegisteredUser:     registeredUser,
+		RestoredFromBackup: restoredFromID,
+		RestoredUserCount:  restoredUsers,
 		ScanSummary:        scanSummary(scan),
 		Forced:             forced,
 		BackupDir:          backupAt,
@@ -843,7 +1061,7 @@ func scanSummary(scan *ServerScan) []string {
 	return scan.Summary
 }
 
-func upsertNodeFromDeploy(st *store.Store, req ServerRequest, cfgPath, hubURL string, hubPort int, hubSvcName, hubCertFP string) (*store.Node, error) {
+func upsertNodeFromDeploy(st *store.Store, req ServerRequest, cfgPath, hubURL string, hubPort int, hubSvcName, hubCertFP string, initAuth *hub.AuthResult) (*store.Node, error) {
 	encTok, err := st.Encrypt(req.Token)
 	if err != nil {
 		return nil, err
@@ -851,6 +1069,15 @@ func upsertNodeFromDeploy(st *store.Store, req ServerRequest, cfgPath, hubURL st
 	encDashPass, err := st.Encrypt(req.DashboardPass)
 	if err != nil {
 		return nil, err
+	}
+	var encHubTok, encFrpcUserTok store.Secret
+	if initAuth != nil {
+		if encHubTok, err = st.Encrypt(initAuth.Token); err != nil {
+			return nil, err
+		}
+		if encFrpcUserTok, err = st.Encrypt(initAuth.Connection.FrpcToken); err != nil {
+			return nil, err
+		}
 	}
 	var encSSHPass, encSSHKey, encSSHKeyPass, encSudoPass store.Secret
 	if req.SaveSSH {
@@ -917,6 +1144,13 @@ func upsertNodeFromDeploy(st *store.Store, req ServerRequest, cfgPath, hubURL st
 			saved.HubPort = hubPort
 			saved.HubServiceName = hubSvcName
 			saved.HubCertFP = hubCertFP
+			if initAuth != nil {
+				saved.HubUsername = initAuth.User.Username
+				saved.HubRole = initAuth.User.Role
+				saved.HubToken = encHubTok
+				saved.FrpcUser = initAuth.Connection.FrpcUser
+				saved.FrpcUserToken = encFrpcUserTok
+			}
 		}
 		saved.UpdatedAt = now
 		return nil

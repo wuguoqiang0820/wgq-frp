@@ -527,13 +527,23 @@ for uf in /etc/systemd/system/*-hub.service /etc/systemd/system/frpdeck-hub*.ser
   emit hubunit "$un" "unitfile" "$uf" "${exec_line:--}" "${desc_line:--}"
 done
 for d in /proc/[0-9]*; do
+  pid=${d#/proc/}
+  [ "$pid" = "$$" ] || [ "$pid" = "$PPID" ] && continue
   [ -r "$d/cmdline" ] || continue
-  cmd=$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null | cut -c1-240)
-  case "$cmd" in *frpdeck*" hub"*|*frpdeck*" hub")
-    pid=${d#/proc/}
-    exe=$(readlink "$d/exe" 2>/dev/null)
-    emit hubproc "$pid" "${exe:-?}" "$cmd"
-  ;; esac
+  argv0=""; argv1=""
+  { IFS= read -r -d '' argv0; IFS= read -r -d '' argv1; } < "$d/cmdline" 2>/dev/null
+  base0=${argv0##*/}
+  case "$base0" in
+    frpdeck|frpdeck-*)
+      case "$argv1" in
+        hub)
+          cmd=$(tr '\000\n\r' '   ' < "$d/cmdline" 2>/dev/null | cut -c1-240)
+          exe=$(readlink "$d/exe" 2>/dev/null)
+          emit hubproc "$pid" "${exe:-?}" "$cmd"
+        ;;
+      esac
+    ;;
+  esac
 done
 for hf in "$INSTALL/hub/hub.json" "$INSTALL/hub/hub-state.json" "/opt/frpdeck-frps/hub/hub.json" "/opt/frpdeck-frps/hub/hub-state.json"; do
   [ -f "$hf" ] || continue

@@ -122,11 +122,11 @@ func startFakeDashboard(t *testing.T) (*httptest.Server, int) {
 	return srv, port
 }
 
-func setupTestHub(t *testing.T, initKey string) (*Server, *httptest.Server, *fakeOps) {
+func setupTestHub(t *testing.T) (*Server, *HubStore, *httptest.Server, *fakeOps) {
 	t.Helper()
 	_, dashPort := startFakeDashboard(t)
 	dir := t.TempDir()
-	st, err := OpenStore(dir, initKey)
+	st, err := OpenStore(dir)
 	if err != nil {
 		t.Fatalf("OpenStore: %v", err)
 	}
@@ -143,7 +143,6 @@ func setupTestHub(t *testing.T, initKey string) (*Server, *httptest.Server, *fak
 	srv := NewServer(cfg, filepath.Join(dir, "hub.json"), st)
 	srv.SetOps(ops)
 
-	// Start TLS httptest server using EnsureTLSCert.
 	cert, _, err := EnsureTLSCert(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"), "127.0.0.1")
 	if err != nil {
 		t.Fatalf("EnsureTLSCert: %v", err)
@@ -152,12 +151,11 @@ func setupTestHub(t *testing.T, initKey string) (*Server, *httptest.Server, *fak
 	ts.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
 	ts.StartTLS()
 	t.Cleanup(ts.Close)
-	return srv, ts, ops
+	return srv, st, ts, ops
 }
 
-func TestRegisterRolesRBACAndPlugin(t *testing.T) {
-	const initKey = "fdk_test_reusable_key_123456"
-	srv, ts, ops := setupTestHub(t, initKey)
+func TestSSHCreatedUsersLoginRBACAndPlugin(t *testing.T) {
+	srv, st, ts, ops := setupTestHub(t)
 	ctx := context.Background()
 
 	// 1. Uninitialized health check + TOFU fingerprint capture.
@@ -185,36 +183,50 @@ func TestRegisterRolesRBACAndPlugin(t *testing.T) {
 		}
 	}
 
-	// 2. Wrong registerKey is rejected.
-	pinned := NewClient(ClientOptions{BaseURL: ts.URL, CertFingerprint: fp})
-	if _, err := pinned.Register(ctx, "wrong-key", "alice", "secret123"); err == nil {
-		t.Fatal("expected error with wrong registerKey")
+	// 2. Public HTTP registration endpoint must NOT exist (accounts are SSH-only).
+	rawClient := ts.Client()
+	resp, err := rawClient.Post(ts.URL+"/hub/api/v1/auth/register", "application/json", strings.NewReader(`{"username":"eve","password":"secret123"}`))
+	if err != nil {
+		t.Fatalf("POST /auth/register: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for removed public register endpoint, got %d", resp.StatusCode)
 	}
 
-	// 3. First registered account becomes admin.
-	aliceAuth, err := pinned.Register(ctx, initKey, "alice", "alicepass")
+	// 3. First account created locally (via SSH `frpdeck hub register`) becomes admin.
+	aliceU, _, err := st.CreateUser("alice", "alicepass", "")
 	if err != nil {
-		t.Fatalf("Register alice: %v", err)
+		t.Fatalf("CreateUser alice: %v", err)
 	}
-	if aliceAuth.User.Role != RoleAdmin {
-		t.Fatalf("first user must be admin, got %q", aliceAuth.User.Role)
+	if aliceU.Role != RoleAdmin {
+		t.Fatalf("first user must be admin, got %q", aliceU.Role)
+	}
+
+	pinned := NewClient(ClientOptions{BaseURL: ts.URL, CertFingerprint: fp})
+	if h2, err := pinned.Health(ctx); err != nil || !h2.Initialized {
+		t.Fatalf("expected initialized=true, got %+v, err=%v", h2, err)
+	}
+
+	aliceAuth, err := pinned.Login(ctx, "alice", "alicepass")
+	if err != nil {
+		t.Fatalf("Login alice: %v", err)
 	}
 	if aliceAuth.Connection.FrpcUser != "alice" || aliceAuth.Connection.FrpcToken == "" || aliceAuth.Connection.FrpsToken != "frps-shared-tok" {
 		t.Fatalf("unexpected connection profile: %+v", aliceAuth.Connection)
 	}
 
-	// Health now reports initialized = true.
-	if h2, err := pinned.Health(ctx); err != nil || !h2.Initialized {
-		t.Fatalf("expected initialized=true, got %+v, err=%v", h2, err)
-	}
-
-	// 4. Same registerKey can be reused to register bob -> standard user.
-	bobAuth, err := pinned.Register(ctx, initKey, "bob", "bobpass")
+	// 4. Subsequent account created via SSH defaults to standard user.
+	bobU, _, err := st.CreateUser("bob", "bobpass", "")
 	if err != nil {
-		t.Fatalf("Register bob with reusable key: %v", err)
+		t.Fatalf("CreateUser bob: %v", err)
 	}
-	if bobAuth.User.Role != RoleUser {
-		t.Fatalf("second user must be user, got %q", bobAuth.User.Role)
+	if bobU.Role != RoleUser {
+		t.Fatalf("second user must be user, got %q", bobU.Role)
+	}
+	bobAuth, err := pinned.Login(ctx, "bob", "bobpass")
+	if err != nil {
+		t.Fatalf("Login bob: %v", err)
 	}
 
 	aliceClient := NewClient(ClientOptions{BaseURL: ts.URL, CertFingerprint: fp, Token: aliceAuth.Token})
@@ -259,9 +271,6 @@ func TestRegisterRolesRBACAndPlugin(t *testing.T) {
 	if _, err := bobClient.ListUsers(ctx); err == nil {
 		t.Fatal("bob must not list users")
 	}
-	if _, err := bobClient.GetRegisterKey(ctx); err == nil {
-		t.Fatal("bob must not read registerKey")
-	}
 
 	// 7. Admin ops work, AND uninstall is strictly forbidden on Hub API!
 	if logs, err := aliceClient.FrpsLogs(ctx, 50); err != nil || !strings.Contains(logs, "line1") {
@@ -283,23 +292,7 @@ func TestRegisterRolesRBACAndPlugin(t *testing.T) {
 		t.Fatalf("expected ops actions recorded, got %v", ops.actions)
 	}
 
-	// 8. Admin can view and rotate registerKey; old key stops working, new key works.
-	gotKey, err := aliceClient.GetRegisterKey(ctx)
-	if err != nil || gotKey != initKey {
-		t.Fatalf("GetRegisterKey = %q, err=%v", gotKey, err)
-	}
-	newKey, err := aliceClient.RotateRegisterKey(ctx)
-	if err != nil || newKey == initKey || !strings.HasPrefix(newKey, "fdk_") {
-		t.Fatalf("RotateRegisterKey = %q, err=%v", newKey, err)
-	}
-	if _, err := pinned.Register(ctx, initKey, "charlie", "charliepass"); err == nil {
-		t.Fatal("old registerKey must be rejected after rotation")
-	}
-	if _, err := pinned.Register(ctx, newKey, "charlie", "charliepass"); err != nil {
-		t.Fatalf("new registerKey must work: %v", err)
-	}
-
-	// 9. frps HTTP Plugin authentication (Login + NewProxy).
+	// 8. frps HTTP Plugin authentication (Login + NewProxy).
 	pluginSrv := httptest.NewServer(srv.PluginHandler())
 	defer pluginSrv.Close()
 
@@ -315,7 +308,6 @@ func TestRegisterRolesRBACAndPlugin(t *testing.T) {
 		return out
 	}
 
-	// Valid bob Login & NewProxy
 	if res := callPlugin("Login", map[string]any{"user": "bob", "metas": map[string]string{"token": bobAuth.Connection.FrpcToken}}); res.Reject {
 		t.Fatalf("expected valid bob Login allowed, got %+v", res)
 	}
@@ -325,21 +317,40 @@ func TestRegisterRolesRBACAndPlugin(t *testing.T) {
 	}); res.Reject {
 		t.Fatalf("expected valid bob NewProxy allowed, got %+v", res)
 	}
-	// Spoofed prefix rejected
 	if res := callPlugin("NewProxy", map[string]any{
 		"user":       map[string]any{"user": "bob", "metas": map[string]string{"token": bobAuth.Connection.FrpcToken}},
 		"proxy_name": "alice.myssh",
 	}); !res.Reject {
 		t.Fatal("spoofed proxy prefix must be rejected")
 	}
-	// Wrong token rejected
 	if res := callPlugin("Login", map[string]any{"user": "bob", "metas": map[string]string{"token": "wrong"}}); !res.Reject {
 		t.Fatal("wrong frpc token must be rejected")
 	}
+	// Default strict mode rejects anonymous legacy token-only frpc clients.
+	if res := callPlugin("Login", map[string]any{"user": "", "metas": map[string]string{}}); !res.Reject {
+		t.Fatal("strict mode must reject anonymous legacy frpc client")
+	}
 
-	// 10. Admin disables bob -> bob's Hub session AND frps plugin auth immediately fail.
+	// Legacy compatibility mode allows anonymous token-only clients while still
+	// strictly rejecting disabled or unauthenticated named Hub users.
+	srv.cfg.AllowLegacyTokenClients = true
+	if res := callPlugin("Login", map[string]any{"user": "", "metas": map[string]string{}}); res.Reject {
+		t.Fatalf("legacy mode should allow anonymous token-only Login, got %+v", res)
+	}
+	if res := callPlugin("NewProxy", map[string]any{
+		"user":       map[string]any{"user": "", "metas": map[string]string{}},
+		"proxy_name": "legacy-ssh",
+	}); res.Reject {
+		t.Fatalf("legacy mode should allow anonymous token-only NewProxy, got %+v", res)
+	}
+	if res := callPlugin("Login", map[string]any{"user": "bob", "metas": map[string]string{"token": "wrong"}}); !res.Reject {
+		t.Fatal("legacy mode must still reject wrong Hub user token")
+	}
+	srv.cfg.AllowLegacyTokenClients = false
+
+	// 9. Admin disables bob -> bob's Hub session AND frps plugin auth immediately fail.
 	dis := true
-	if _, err := aliceClient.UpdateUser(ctx, bobAuth.User.ID, nil, &dis); err != nil {
+	if _, err := aliceClient.UpdateUser(ctx, bobU.ID, nil, &dis); err != nil {
 		t.Fatalf("disable bob: %v", err)
 	}
 	if _, err := bobClient.Me(ctx); err == nil {
@@ -349,23 +360,22 @@ func TestRegisterRolesRBACAndPlugin(t *testing.T) {
 		t.Fatal("disabled bob frpc Login must be rejected")
 	}
 
-	// 11. Cannot disable/demote last active admin or delete self.
-	if _, err := aliceClient.UpdateUser(ctx, aliceAuth.User.ID, nil, &dis); err == nil {
+	// 10. Cannot disable/demote last active admin or delete self.
+	if _, err := aliceClient.UpdateUser(ctx, aliceU.ID, nil, &dis); err == nil {
 		t.Fatal("must not disable last active admin")
 	}
 	userRole := RoleUser
-	if _, err := aliceClient.UpdateUser(ctx, aliceAuth.User.ID, &userRole, nil); err == nil {
+	if _, err := aliceClient.UpdateUser(ctx, aliceU.ID, &userRole, nil); err == nil {
 		t.Fatal("must not demote last active admin")
 	}
-	if err := aliceClient.DeleteUser(ctx, aliceAuth.User.ID); err == nil {
+	if err := aliceClient.DeleteUser(ctx, aliceU.ID); err == nil {
 		t.Fatal("must not delete self")
 	}
 }
 
-func TestConcurrentFirstRegisterOnlyOneAdmin(t *testing.T) {
-	const initKey = "fdk_race_key_123456"
+func TestConcurrentFirstCreateUserOnlyOneAdmin(t *testing.T) {
 	dir := t.TempDir()
-	st, err := OpenStore(dir, initKey)
+	st, err := OpenStore(dir)
 	if err != nil {
 		t.Fatalf("OpenStore: %v", err)
 	}
@@ -377,9 +387,9 @@ func TestConcurrentFirstRegisterOnlyOneAdmin(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			u, _, _, err := st.Register(initKey, "user"+strconv.Itoa(idx), "pass1234")
+			u, _, err := st.CreateUser("user"+strconv.Itoa(idx), "pass1234", "")
 			if err != nil {
-				t.Errorf("register user%d: %v", idx, err)
+				t.Errorf("create user%d: %v", idx, err)
 				return
 			}
 			roles[idx] = u.Role

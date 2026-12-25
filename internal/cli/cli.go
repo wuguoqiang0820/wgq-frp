@@ -19,6 +19,7 @@ import (
 
 	"frpdeck/internal/app"
 	"frpdeck/internal/deploy"
+	"frpdeck/internal/embedded"
 	"frpdeck/internal/skill"
 	"frpdeck/internal/sshx"
 	"frpdeck/internal/store"
@@ -84,7 +85,16 @@ func Run(args []string) int {
 		printRootHelp()
 		return ExitOK
 	case "version":
-		return emitOK(opts, map[string]any{"version": Version, "os": runtime.GOOS, "arch": runtime.GOARCH}, fmt.Sprintf("frpdeck %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH))
+		emb := embedded.Info()
+		human := fmt.Sprintf("frpdeck %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+		if emb.FrpVersion != "" && len(emb.FRPS) > 0 {
+			human += fmt.Sprintf("内置服务端: frps v%s (%s)", emb.FrpVersion, strings.Join(emb.FRPS, ", "))
+			if len(emb.Hub) > 0 {
+				human += fmt.Sprintf(" + Hub (%s)", strings.Join(emb.Hub, ", "))
+			}
+			human += "\n"
+		}
+		return emitOK(opts, map[string]any{"version": Version, "os": runtime.GOOS, "arch": runtime.GOARCH, "embedded": emb}, human)
 	case "hub":
 		return cmdHub(opts, subArgs)
 	case "schema":
@@ -302,8 +312,8 @@ func cmdServer(svc *app.Service, opts GlobalOpts, args []string) int {
 		return cmdServerHubLogin(ctx, svc, opts, args[1:])
 	case "uninstall":
 		return cmdServerUninstall(ctx, svc, opts, args[1:])
-	case "register-key":
-		return cmdServerRegisterKey(ctx, svc, opts, args[1:])
+	case "backups", "backup":
+		return cmdServerBackups(svc, opts, args[1:])
 	case "users":
 		return cmdServerUsers(ctx, svc, opts, args[1:])
 	case "update":
@@ -557,9 +567,34 @@ func cmdServerDeploy(ctx context.Context, svc *app.Service, opts GlobalOpts, arg
 	fs.StringVar(&req.HubBinPath, "hub-bin", "", "Explicit Linux frpdeck ELF binary path for cross-OS/arch deploy")
 	fs.StringVar(&req.HubBinaryURL, "hub-url", "", "Download URL template for Linux frpdeck Hub binary")
 	fs.BoolVar(&req.DisableHubTLS, "disable-hub-tls", false, "Disable TLS on remote Hub (not recommended)")
+	fs.BoolVar(&req.AllowLegacyTokenClients, "allow-legacy-clients", false, "Allow traditional frpc clients that authenticate with auth.token only (no Hub user)")
+	fs.StringVar(&req.InitUsername, "init-user", "", "Optional initial Hub account username to register over SSH during deploy")
+	fs.StringVar(&req.InitPassword, "init-password", "", "Optional initial Hub account password")
+	fs.StringVar(&req.InitRole, "init-role", "admin", "Optional initial Hub account role: admin | user")
+	fs.StringVar(&req.BackupID, "from-backup", "", "Restore original frps.toml, Hub accounts and TLS cert (same host) from a local backup ID or name")
 
 	if err := fs.Parse(args); err != nil {
 		return emitErr(opts, ExitUsage, err.Error())
+	}
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	if strings.TrimSpace(req.BackupID) != "" {
+		// Let the backup provide original paths/ports unless caller explicitly overrides them.
+		if !visited["install-dir"] {
+			req.InstallDir = ""
+		}
+		if !visited["service-name"] {
+			req.ServiceName = ""
+		}
+		if !visited["bind-port"] {
+			req.BindPort = 0
+		}
+		if !visited["dashboard-port"] {
+			req.DashboardPort = 0
+		}
+		if !visited["dashboard-user"] {
+			req.DashboardUser = ""
+		}
 	}
 	if !*noHub && !req.Local {
 		req.EnableHub = true
@@ -606,17 +641,27 @@ func cmdServerDeploy(ctx context.Context, svc *app.Service, opts GlobalOpts, arg
 	}
 	var human string
 	if res.HubEnabled {
+		acctLine := "尚未注册（可通过 `frpdeck server register` 或 Web 界面「SSH 注册账号」创建管理员或普通账号）"
+		if res.RegisteredUser != nil {
+			acctLine = fmt.Sprintf("%s (%s)", res.RegisteredUser.Username, res.RegisteredUser.Role)
+		} else if res.RestoredFromBackup != "" {
+			acctLine = fmt.Sprintf("已从备份 %s 原样恢复 %d 个账号，原账号密码直接可用", res.RestoredFromBackup, res.RestoredUserCount)
+		}
+		backupLine := ""
+		if res.RestoredFromBackup != "" {
+			backupLine = fmt.Sprintf("恢复自备份     : %s (含 %d 个账号)\n", res.RestoredFromBackup, res.RestoredUserCount)
+		}
 		human = fmt.Sprintf(`部署成功！
 Node ID        : %s
 Server         : %s:%d
 Hub URL        : %s
 TLS 指纹       : %s
-注册 Key       : %s  (请妥善保存，用于注册管理员与后续账号)
-FRP Version    : v%s
+初始账号       : %s
+%sFRP Version    : v%s
 Health         : %v (%s)
 Ports To Open  : %s
-`, res.NodeID, res.Host, res.BindPort, res.HubURL, res.HubCertFingerprint, res.RegisterKey,
-			res.FrpVersion, res.HealthOK, res.HealthNote, strings.Join(res.PortsToOpen, ", "))
+`, res.NodeID, res.Host, res.BindPort, res.HubURL, res.HubCertFingerprint, acctLine,
+			backupLine, res.FrpVersion, res.HealthOK, res.HealthNote, strings.Join(res.PortsToOpen, ", "))
 	} else {
 		human = fmt.Sprintf(`部署成功！
 Node ID        : %s
@@ -1333,11 +1378,11 @@ func printRootHelp() {
   auth                   管理本地管理员密码与 API Token
   settings               读取/修改默认 frp 版本与镜像源
 
-  server deploy          通过 SSH 一键部署远程 frps + frpdeck-hub 并返回注册 Key（先探查，已部署不可重复部署）
-  server uninstall       通过 SSH 彻底卸载并回收远程 frps 与 frpdeck-hub（必须重新提供 SSH 凭证）
-  server register        使用首次部署返回的 Key 在远程 Hub 注册账号（首号为管理员，后续为普通用户）
+  server deploy          通过 SSH 一键部署远程 frps + frpdeck-hub（先探查，已部署不可重复部署；支持 --from-backup 原样恢复）
+  server uninstall       通过 SSH 彻底卸载并回收远程 frps 与 frpdeck-hub（卸载前默认自动加密备份原配置与账号到本机）
+  server backups         管理本机加密保存的服务端配置备份 (list / show / export / import / delete)
+  server register        通过 SSH 在已部署的远程服务端注册管理员或普通账号
   server hub-login       在任意电脑使用账号密码登录远程 Hub 并自动同步 FRPC 接入凭证
-  server register-key <id> [--rotate]  管理员查看或重置远程 Hub 的注册 Key
   server users <id>      管理员查看远程 Hub 已注册账号列表
   server scan            只读探查是否已有 frps / frpdeck-hub，不部署：--local 探查本机，--host <ip> 探查远程主机 (SSH)
   server test-ssh        测试目标机 SSH 连通性，并只读探查目标机是否已有 frps / frpdeck-hub
@@ -1559,21 +1604,32 @@ func commandSchema() map[string]any {
 					fspec("--hub-bin", "string", false, "Explicit Linux frpdeck ELF binary path for cross-OS/arch deploy"),
 					fspec("--hub-url", "string", false, "Download URL template for Linux frpdeck Hub binary"),
 					fspec("--disable-hub-tls", "bool", false, "Disable TLS on remote Hub"),
+					fspec("--allow-legacy-clients", "bool", false, "Allow traditional frpc clients authenticating with auth.token only (auto-enabled when restoring plain frps.toml)"),
+					fspec("--init-user", "string", false, "Optional initial Hub account username to register over SSH during deploy"),
+					fspec("--init-password", "string", false, "Optional initial Hub account password"),
+					fspec("--init-role", "string", false, "Optional initial Hub account role: admin | user"),
+					fspec("--from-backup", "string", false, "Restore original frps.toml, Hub accounts, and same-host TLS cert from a local backup ID or name"),
 				},
 			},
 			{
 				"command": "server register",
-				"summary": "Register an account on a deployed remote frpdeck-hub using the reusable RegisterKey (first account becomes admin; subsequent accounts become standard users) and store the authenticated node locally.",
+				"summary": "Connect to a deployed remote frpdeck-hub server over SSH to register a new admin or standard user account (admin can configure and operate frps; user can connect FRPC and view own tunnels), then automatically log in over HTTPS.",
 				"flags": []flagSpec{
 					fspec("--node", "string", false, "Existing local node ID or name (optional)"),
 					fspec("--name", "string", false, "Display name for this node"),
-					fspec("--hub-url", "string", false, "Remote Hub URL (e.g. https://1.2.3.4:7500)"),
-					fspec("--host", "string", false, "Remote server IP or domain"),
-					fspec("--hub-port", "int", false, "Remote Hub port (default 7500)"),
-					fspec("--cert-fp", "string", false, "Expected Hub TLS SHA-256 fingerprint (optional, TOFU if empty)"),
-					fspec("--key", "string", true, "Registration Key returned on first deployment"),
-					fspec("--user", "string", true, "Username to register"),
-					fspec("--password", "string", true, "Password (min 6 chars)"),
+					fspec("--host", "string", true, "Remote server IP or domain (SSH)"),
+					fspec("--ssh-port", "int", false, "SSH port (default 22)"),
+					fspec("--ssh-user", "string", false, "SSH user (default root)"),
+					fspec("--ssh-password", "string", false, "SSH password"),
+					fspec("--key-file", "string", false, "SSH private key file path"),
+					fspec("--key", "string", false, "SSH private key content"),
+					fspec("--key-pass", "string", false, "Encrypted private key passphrase"),
+					fspec("--sudo-password", "string", false, "Sudo password"),
+					fspec("--insecure", "bool", false, "Skip SSH host key check"),
+					fspec("--install-dir", "string", false, "Optional remote install dir override"),
+					fspec("--user", "string", true, "Hub account username to register"),
+					fspec("--password", "string", true, "Hub account password (min 6 chars)"),
+					fspec("--role", "string", false, "Account role: admin (can configure server) | user (standard FRPC user)"),
 				},
 			},
 			{
@@ -1592,7 +1648,7 @@ func commandSchema() map[string]any {
 			},
 			{
 				"command": "server uninstall",
-				"summary": "Stop, remove and reclaim remote frps and frpdeck-hub strictly over SSH (always requires explicit SSH credentials).",
+				"summary": "Stop, remove and reclaim remote frps and frpdeck-hub strictly over SSH (always requires explicit SSH credentials). Automatically captures an encrypted local backup of frps.toml, Hub accounts and TLS cert before wiping the remote host unless --no-backup is passed.",
 				"flags": []flagSpec{
 					fspec("--node", "string", false, "Optional local node ID to remove after SSH uninstall"),
 					fspec("--host", "string", true, "Target server IP or domain"),
@@ -1606,14 +1662,37 @@ func commandSchema() map[string]any {
 					fspec("--insecure", "bool", false, "Skip SSH host key check"),
 					fspec("--service-name", "string", false, "Optional service name override"),
 					fspec("--install-dir", "string", false, "Optional install dir override"),
+					fspec("--no-backup", "bool", false, "Skip automatic encrypted local backup before wiping remote host"),
+					fspec("--backup-name", "string", false, "Optional custom label for the local backup snapshot"),
 				},
 			},
 			{
-				"command": "server register-key <node>",
-				"summary": "Admin only: view or rotate the reusable registration key on a remote frpdeck-hub.",
+				"command": "server backups list",
+				"summary": "List encrypted local server configuration and Hub account backups captured before SSH uninstall.",
+			},
+			{
+				"command": "server backups show <id-or-name>",
+				"summary": "Inspect a local server backup snapshot and preview its decrypted frps.toml.",
+			},
+			{
+				"command": "server backups export <id-or-name>",
+				"summary": "Export a stored local backup to a portable JSON file (frps.toml, Hub accounts, TLS cert) for archiving or restoring from another computer.",
 				"flags": []flagSpec{
-					fspec("--rotate", "bool", false, "Generate a new registration key"),
+					fspec("--out", "string", false, "Output file path (prints JSON to stdout if omitted)"),
 				},
+			},
+			{
+				"command": "server backups import",
+				"summary": "Import an exported frpdeck backup JSON file or a standalone frps.toml file into local backups so it can be restored onto a new server.",
+				"flags": []flagSpec{
+					fspec("--file", "string", true, "Path to exported .json backup file or frps.toml"),
+					fspec("--name", "string", false, "Optional custom label for the imported backup"),
+					fspec("--source-host", "string", false, "Optional original server IP/domain"),
+				},
+			},
+			{
+				"command": "server backups delete <id-or-name>",
+				"summary": "Delete a stored local server backup snapshot.",
 			},
 			{
 				"command": "server users <node>",

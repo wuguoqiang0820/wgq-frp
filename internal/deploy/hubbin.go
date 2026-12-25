@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"frpdeck/internal/embedded"
 	"frpdeck/internal/store"
 )
 
@@ -51,7 +52,15 @@ func resolveHubBinary(ctx context.Context, st *store.Store, targetOS, targetArch
 		}
 	}
 
-	// 3. Same OS + arch: push the currently running frpdeck binary directly!
+	// 3. Built-in embedded slim Linux Hub binary (fast SSH upload, works offline & cross-OS).
+	if b, ok, err := embedded.Hub(targetOS, targetArch); err != nil {
+		return nil, fmt.Errorf("解压内置 Hub 二进制失败: %w", err)
+	} else if ok {
+		logf("      使用程序内置的精简版 frpdeck Hub 二进制 (%s/%s, %d KB)，无需临时下载", targetOS, targetArch, len(b)/1024)
+		return b, nil
+	}
+
+	// 4. Same OS + arch: push the currently running frpdeck binary directly!
 	if runtime.GOOS == targetOS && runtime.GOARCH == targetArch {
 		if exe, err := os.Executable(); err == nil {
 			if realExe, rerr := filepath.EvalSymlinks(exe); rerr == nil {
