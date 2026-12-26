@@ -5,6 +5,15 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_RELEASE_REPO,
+  bootstrapKernel,
+  canBuildFromSource,
+  expectedAssetName,
+  managedBinaryPath,
+  mapGoArch,
+  mapGoOS,
+} from './bootstrap.js';
 import { FRPDECK_TOOL_CATALOG } from './tools.js';
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -13,20 +22,7 @@ const DEFAULT_TARGET_URL = 'http://127.0.0.1:17500';
 const SYSTEMD_UNIT_NAME = 'frpdeck.service';
 const PLUGIN_CONFIG_FILE = 'dsh-plugin.json';
 
-function mapGoOS(platform) {
-  if (platform === 'win32') return 'windows';
-  if (platform === 'darwin') return 'darwin';
-  return 'linux';
-}
-
-function mapGoArch(arch) {
-  if (arch === 'x64') return 'amd64';
-  if (arch === 'arm64') return 'arm64';
-  if (arch === 'ia32') return '386';
-  return arch;
-}
-
-export function resolveFrpdeckBinary(rootDir = PLUGIN_ROOT) {
+export function resolveFrpdeckBinary(rootDir = PLUGIN_ROOT, dataDir = resolveFrpdeckHome()) {
   if (process.env.FRPDECK_BIN && fs.existsSync(process.env.FRPDECK_BIN)) {
     return process.env.FRPDECK_BIN;
   }
@@ -37,6 +33,7 @@ export function resolveFrpdeckBinary(rootDir = PLUGIN_ROOT) {
   const candidates = [
     path.join(rootDir, 'bin', `frpdeck${ext}`),
     path.join(rootDir, 'dist', `frpdeck-${goos}-${goarch}${ext}`),
+    managedBinaryPath(dataDir),
     path.join(rootDir, `frpdeck${ext}`),
   ];
   for (const cand of candidates) {
@@ -51,7 +48,7 @@ export function resolveFrpdeckBinary(rootDir = PLUGIN_ROOT) {
       if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
     } catch {}
   }
-  return `frpdeck${ext}`;
+  return managedBinaryPath(dataDir);
 }
 
 function isLoopbackHost(hostname) {
@@ -125,9 +122,13 @@ export class FrpdeckBridge {
     this.dataDir = options.dataDir || resolveFrpdeckHome();
     this.binaryOverride = options.binary || '';
     this.target = options.targetUrl ? new URL(options.targetUrl) : null;
+    this.releaseRepo = options.releaseRepo || process.env.FRPDECK_RELEASE_REPO || DEFAULT_RELEASE_REPO;
+    this.releaseApiBase = options.releaseApiBase || process.env.FRPDECK_RELEASE_API_BASE || 'https://api.github.com';
+    this.skipExecCheck = Boolean(options.skipExecCheck);
     this.defaultExposeAgentTools = Boolean(options.defaultExposeAgentTools);
     this.toolsController = null;
     this.routeDisposers = [];
+    this._bootstrapPromise = null;
     this.disposed = false;
   }
 
@@ -203,7 +204,7 @@ export class FrpdeckBridge {
   }
 
   _binary() {
-    return this.binaryOverride || resolveFrpdeckBinary(this.pluginRoot);
+    return this.binaryOverride || resolveFrpdeckBinary(this.pluginRoot, this.dataDir);
   }
 
   _transport(t) {
@@ -322,6 +323,10 @@ export class FrpdeckBridge {
       port: t.port,
       binary: bin,
       binaryExists: fs.existsSync(bin),
+      managedBinaryPath: managedBinaryPath(this.dataDir),
+      canLocalBuild: canBuildFromSource(this.pluginRoot),
+      releaseRepo: this.releaseRepo,
+      expectedAsset: expectedAssetName(),
       dataDir: this.dataDir,
       embedded: health?.embedded || null,
       systemd,
@@ -443,6 +448,50 @@ export class FrpdeckBridge {
     return this.getMeta();
   }
 
+  async bootstrapService(body = {}) {
+    const t = this._target();
+    if (!isLoopbackHost(t.hostname)) {
+      throw new Error(`当前 FRPDECK_URL (${t.origin}) 指向远端主机，无法在本机安装内核`);
+    }
+    if (this._bootstrapPromise) {
+      return this._bootstrapPromise;
+    }
+    const run = async () => {
+      const mode = body.mode === 'release' || body.mode === 'build' ? body.mode : 'auto';
+      const result = await bootstrapKernel({
+        mode,
+        pluginRoot: this.pluginRoot,
+        dataDir: this.dataDir,
+        repo: this.releaseRepo,
+        apiBase: this.releaseApiBase,
+        version: typeof body.version === 'string' ? body.version.trim() : '',
+        mirror: typeof body.mirror === 'string' ? body.mirror.trim() : '',
+        skipExecCheck: this.skipExecCheck,
+      });
+      // Prefer the freshly installed managed binary for subsequent actions in this session.
+      this.binaryOverride = result.binary;
+
+      if (body.installSystemd && process.platform === 'linux') {
+        const sd = await this._systemdStatus();
+        await this.installSystemdService();
+        if (sd.active) {
+          await this.systemdAction('restart');
+        }
+      } else if (body.startAfter !== false) {
+        const existing = await this._probeHealth();
+        if (!existing) {
+          await this.startBackgroundService();
+        }
+      }
+      const meta = await this.getMeta();
+      return { ...meta, bootstrap: result };
+    };
+    this._bootstrapPromise = run().finally(() => {
+      this._bootstrapPromise = null;
+    });
+    return this._bootstrapPromise;
+  }
+
   async apiJSON(method, apiPath, body) {
     const t = this._target();
     const token = this._readToken();
@@ -516,6 +565,11 @@ export class FrpdeckBridge {
     }
     if (subPath === '/service/start' && req.method === 'POST') {
       this._sendJson(res, 200, { ok: true, data: await this.startBackgroundService() });
+      return;
+    }
+    if (subPath === '/service/bootstrap' && req.method === 'POST') {
+      const body = await this._readJsonBody(req);
+      this._sendJson(res, 200, { ok: true, data: await this.bootstrapService(body) });
       return;
     }
     if (subPath === '/service/install-systemd' && req.method === 'POST') {

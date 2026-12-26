@@ -1541,11 +1541,16 @@ window.__ModuleLoader__.load({
       const [saving, setSaving] = useState(false);
       const [svcBusy, setSvcBusy] = useState('');
 
-      async function runLocalSvc(endpoint, okMsg) {
+      async function runLocalSvc(endpoint, okMsg, body) {
         setSvcBusy(endpoint);
         try {
-          await apiFetch(`${BASE}${endpoint}`, { method: 'POST' });
-          notify(okMsg, 'ok');
+          const res = await apiFetch(`${BASE}${endpoint}`, { method: 'POST', ...(body ? { body } : {}) });
+          if (endpoint === '/service/bootstrap' && res?.bootstrap) {
+            const how = res.bootstrap.method === 'build' ? '本地源码编译' : `Release ${res.bootstrap.version}`;
+            notify(`内核安装完成 (${how})`, 'ok');
+          } else {
+            notify(okMsg, 'ok');
+          }
           await refreshAll();
         } catch (err) { notify(err.message, 'err'); }
         finally { setSvcBusy(''); }
@@ -1632,6 +1637,7 @@ window.__ModuleLoader__.load({
                 meta.ready ? '在线' : '未运行')),
             h('div', { className: 'fd-kv-list' },
               h('div', { className: 'fd-kv-row' }, h('span', { className: 'fd-muted fd-xs' }, '后台 API'), h('span', { className: 'fd-mono fd-xs' }, meta.targetUrl || 'http://127.0.0.1:17500')),
+              h('div', { className: 'fd-kv-row' }, h('span', { className: 'fd-muted fd-xs' }, '本机内核'), h('span', { className: 'fd-mono fd-xs fd-break' }, meta.binaryExists ? meta.binary : `未安装 (${meta.expectedAsset || 'frpdeck'})`)),
               h('div', { className: 'fd-kv-row' }, h('span', { className: 'fd-muted fd-xs' }, 'systemd 常驻'), h('span', { className: 'fd-xs' },
                 meta.systemd?.supported
                   ? (meta.systemd.installed
@@ -1641,16 +1647,27 @@ window.__ModuleLoader__.load({
               h('div', { className: 'fd-kv-row' }, h('span', { className: 'fd-muted fd-xs' }, '内置离线服务端'), h('span', { className: 'fd-mono fd-xs' }, emb.frpVersion ? `v${emb.frpVersion} (${(emb.frps || []).join(', ')})` : '-')),
               h('div', { className: 'fd-kv-row' }, h('span', { className: 'fd-muted fd-xs' }, '共享数据目录'), h('span', { className: 'fd-mono fd-xs fd-break' }, meta.dataDir || '~/.frpdeck'))),
             meta.isLocalTarget !== false ? h('div', { className: 'fd-actions', style: { marginTop: '12px' } },
-              !meta.ready ? h('button', { type: 'button', className: 'fd-btn fd-btn-primary fd-btn-xs', disabled: Boolean(svcBusy), onClick: () => runLocalSvc('/service/start', '独立后台服务已启动') }, svcBusy === '/service/start' ? '启动中…' : '后台启动服务') : null,
-              meta.systemd?.supported && !meta.systemd.installed
-                ? h('button', { type: 'button', className: 'fd-btn fd-btn-xs', disabled: Boolean(svcBusy), onClick: () => runLocalSvc('/service/install-systemd', '已安装并启用开机常驻服务 frpdeck.service') }, svcBusy === '/service/install-systemd' ? '安装中…' : '安装开机常驻服务')
-                : null,
-              meta.systemd?.installed
-                ? [
-                  h('button', { key: 'rs', type: 'button', className: 'fd-btn fd-btn-xs', disabled: Boolean(svcBusy), onClick: () => runLocalSvc('/service/restart', 'frpdeck.service 已重启') }, '重启常驻'),
-                  h('button', { key: 'st', type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', disabled: Boolean(svcBusy), onClick: () => runLocalSvc('/service/stop', 'frpdeck.service 已停止') }, '停止'),
-                  h('button', { key: 'un', type: 'button', className: 'fd-btn fd-btn-danger fd-btn-xs', disabled: Boolean(svcBusy), onClick: () => { if (window.confirm('确认卸载用户级 systemd 常驻服务 frpdeck.service？')) runLocalSvc('/service/uninstall-systemd', '已卸载常驻服务'); } }, '卸载常驻'),
-                ] : null) : h('div', { className: 'fd-muted fd-xs', style: { marginTop: '10px' } }, '当前指向远端 FRPDeck 地址，请在目标机器管理其启停。'))),
+              !meta.binaryExists ? [
+                meta.systemd?.supported
+                  ? h('button', { key: 'boot-sd', type: 'button', className: 'fd-btn fd-btn-primary fd-btn-xs', disabled: Boolean(svcBusy), onClick: () => runLocalSvc('/service/bootstrap', '内核已安装并设为开机常驻', { mode: 'auto', installSystemd: true, startAfter: true, mirror: mirror.trim() }) }, svcBusy === '/service/bootstrap' ? '安装中…' : '一键安装内核并常驻')
+                  : null,
+                h('button', { key: 'boot-run', type: 'button', className: `fd-btn ${meta.systemd?.supported ? '' : 'fd-btn-primary '}fd-btn-xs`, disabled: Boolean(svcBusy), onClick: () => runLocalSvc('/service/bootstrap', '内核已安装并后台启动', { mode: 'auto', startAfter: true, mirror: mirror.trim() }) }, svcBusy === '/service/bootstrap' ? '安装中…' : '安装内核并后台启动'),
+                meta.canLocalBuild
+                  ? h('button', { key: 'boot-go', type: 'button', className: 'fd-btn fd-btn-xs', disabled: Boolean(svcBusy), onClick: () => runLocalSvc('/service/bootstrap', '本地 Go 编译内核完成', { mode: 'build', startAfter: true }) }, '本地 Go 编译')
+                  : null,
+              ] : [
+                !meta.ready ? h('button', { key: 'start', type: 'button', className: 'fd-btn fd-btn-primary fd-btn-xs', disabled: Boolean(svcBusy), onClick: () => runLocalSvc('/service/start', '独立后台服务已启动') }, svcBusy === '/service/start' ? '启动中…' : '后台启动服务') : null,
+                meta.systemd?.supported && !meta.systemd.installed
+                  ? h('button', { key: 'inst', type: 'button', className: 'fd-btn fd-btn-xs', disabled: Boolean(svcBusy), onClick: () => runLocalSvc('/service/install-systemd', '已安装并启用开机常驻服务 frpdeck.service') }, svcBusy === '/service/install-systemd' ? '安装中…' : '安装开机常驻服务')
+                  : null,
+                meta.systemd?.installed
+                  ? [
+                    h('button', { key: 'rs', type: 'button', className: 'fd-btn fd-btn-xs', disabled: Boolean(svcBusy), onClick: () => runLocalSvc('/service/restart', 'frpdeck.service 已重启') }, '重启常驻'),
+                    h('button', { key: 'st', type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', disabled: Boolean(svcBusy), onClick: () => runLocalSvc('/service/stop', 'frpdeck.service 已停止') }, '停止'),
+                    h('button', { key: 'un', type: 'button', className: 'fd-btn fd-btn-danger fd-btn-xs', disabled: Boolean(svcBusy), onClick: () => { if (window.confirm('确认卸载用户级 systemd 常驻服务 frpdeck.service？')) runLocalSvc('/service/uninstall-systemd', '已卸载常驻服务'); } }, '卸载常驻'),
+                  ] : null,
+                h('button', { key: 'upd', type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', disabled: Boolean(svcBusy), onClick: () => runLocalSvc('/service/bootstrap', '内核已更新', { mode: 'auto', installSystemd: Boolean(meta.systemd?.installed), startAfter: true, mirror: mirror.trim() }) }, svcBusy === '/service/bootstrap' ? '更新中…' : '更新内核'),
+              ]) : h('div', { className: 'fd-muted fd-xs', style: { marginTop: '10px' } }, '当前指向远端 FRPDeck 地址，请在目标机器管理其启停。'))),
 
         // Local encrypted backups
         h('div', { className: 'fd-card' },
@@ -1711,6 +1728,21 @@ window.__ModuleLoader__.load({
       const [deployPrefill, setDeployPrefill] = useState(null);
       const [toast, setToast] = useState(null);
       const [modal, setModal] = useState(null);
+      const [bootstrapping, setBootstrapping] = useState(false);
+
+      async function handleBootstrap(opts) {
+        setBootstrapping(true);
+        try {
+          const res = await apiFetch(`${BASE}/service/bootstrap`, { method: 'POST', body: opts });
+          const how = res?.bootstrap?.method === 'build' ? '本地编译' : `Release ${res?.bootstrap?.version || ''}`;
+          notify(`已安装本机内核 (${how}) 并启动独立后台服务`, 'ok');
+          await refreshAll();
+        } catch (err) {
+          notify(err.message, 'err');
+        } finally {
+          setBootstrapping(false);
+        }
+      }
 
       const notify = useCallback((msg, kind = 'info') => {
         const id = Date.now() + Math.random();
@@ -1794,25 +1826,53 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'fd-btn fd-btn-xs', onClick: refreshAll }, '重试'))) : null,
 
         meta && !meta.ready ? h('div', { className: 'fd-alert fd-alert-warn' },
-          h('div', null, h('strong', null, '本机独立 frpdeck 后台服务当前未运行：'), `DSH 插件采用零启动开销直连模式（目标 ${meta.targetUrl || 'http://127.0.0.1:17500'}），不会随 DSH 自动拉起或关闭后台服务。`),
-          h('div', { className: 'fd-actions', style: { marginTop: '8px' } },
-            meta.isLocalTarget !== false ? h('button', {
-              type: 'button',
-              className: 'fd-btn fd-btn-primary fd-btn-xs',
-              onClick: async () => {
-                try { await apiFetch(`${BASE}/service/start`, { method: 'POST' }); notify('独立后台服务已启动', 'ok'); await refreshAll(); }
-                catch (err) { notify(err.message, 'err'); }
-              },
-            }, '后台启动独立服务（脱离 DSH 运行）') : null,
-            meta.isLocalTarget !== false && meta.systemd?.supported && !meta.systemd.installed ? h('button', {
-              type: 'button',
-              className: 'fd-btn fd-btn-xs',
-              onClick: async () => {
-                try { await apiFetch(`${BASE}/service/install-systemd`, { method: 'POST' }); notify('已安装开机常驻服务 frpdeck.service', 'ok'); await refreshAll(); }
-                catch (err) { notify(err.message, 'err'); }
-              },
-            }, '安装为开机后台服务 (systemd --user)') : null,
-            h('button', { type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', onClick: refreshAll }, '重新检测'))) : null,
+          !meta.binaryExists && meta.isLocalTarget !== false
+            ? h('div', null,
+              h('div', null,
+                h('strong', null, '本机尚未安装 frpdeck 内核：'),
+                `新机器首次安装插件后不会擅自后台常驻或阻塞 DSH 启动。点击下方按钮可自动获取 ${meta.expectedAsset || 'frpdeck'}（SHA256 校验${meta.canLocalBuild ? '，无 Release 时自动回退本地 Go 编译' : ''}）到 `,
+                h('code', { className: 'fd-mono' }, meta.managedBinaryPath || '~/.frpdeck/bin/frpdeck'),
+                ' 并拉起独立后台服务。'),
+              h('div', { className: 'fd-actions', style: { marginTop: '9px' } },
+                meta.systemd?.supported ? h('button', {
+                  type: 'button',
+                  className: 'fd-btn fd-btn-primary fd-btn-xs',
+                  disabled: bootstrapping,
+                  onClick: () => handleBootstrap({ mode: 'auto', installSystemd: true, startAfter: true }),
+                }, bootstrapping ? '正在安装内核…' : '一键安装内核并设为开机常驻 (systemd)') : null,
+                h('button', {
+                  type: 'button',
+                  className: `fd-btn ${meta.systemd?.supported ? '' : 'fd-btn-primary '}fd-btn-xs`,
+                  disabled: bootstrapping,
+                  onClick: () => handleBootstrap({ mode: 'auto', startAfter: true }),
+                }, bootstrapping ? '正在安装内核…' : '一键安装内核并后台启动'),
+                meta.canLocalBuild ? h('button', {
+                  type: 'button',
+                  className: 'fd-btn fd-btn-xs',
+                  disabled: bootstrapping,
+                  onClick: () => handleBootstrap({ mode: 'build', startAfter: true }),
+                }, '本地 Go 编译内核') : null,
+                h('button', { type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', disabled: bootstrapping, onClick: refreshAll }, '重新检测')))
+            : h('div', null,
+              h('div', null, h('strong', null, '本机独立 frpdeck 后台服务当前未运行：'), `DSH 插件采用零启动开销直连模式（目标 ${meta.targetUrl || 'http://127.0.0.1:17500'}），不会随 DSH 自动拉起或关闭后台服务。`),
+              h('div', { className: 'fd-actions', style: { marginTop: '8px' } },
+                meta.isLocalTarget !== false ? h('button', {
+                  type: 'button',
+                  className: 'fd-btn fd-btn-primary fd-btn-xs',
+                  onClick: async () => {
+                    try { await apiFetch(`${BASE}/service/start`, { method: 'POST' }); notify('独立后台服务已启动', 'ok'); await refreshAll(); }
+                    catch (err) { notify(err.message, 'err'); }
+                  },
+                }, '后台启动独立服务（脱离 DSH 运行）') : null,
+                meta.isLocalTarget !== false && meta.systemd?.supported && !meta.systemd.installed ? h('button', {
+                  type: 'button',
+                  className: 'fd-btn fd-btn-xs',
+                  onClick: async () => {
+                    try { await apiFetch(`${BASE}/service/install-systemd`, { method: 'POST' }); notify('已安装开机常驻服务 frpdeck.service', 'ok'); await refreshAll(); }
+                    catch (err) { notify(err.message, 'err'); }
+                  },
+                }, '安装为开机后台服务 (systemd --user)') : null,
+                h('button', { type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', onClick: refreshAll }, '重新检测')))) : null,
 
         // Segmented Pill Navigation Bar
         h('div', { className: 'fd-topbar' },

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -8,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 import * as hostPlugin from '../index.js';
-import { FrpdeckBridge } from '../lib/bridge.js';
+import { expectedAssetName, managedBinaryPath, parseSha256Sums } from '../lib/bootstrap.js';
+import { FrpdeckBridge, resolveFrpdeckBinary } from '../lib/bridge.js';
 import { createFrpdeckToolsController } from '../lib/tools.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -351,11 +353,82 @@ test('FrpdeckBridge returns 503 daemon_offline without spawning when independent
   }
 });
 
-test('FrpdeckBridge refuses local service start/install when targeting non-loopback FRPDECK_URL', async () => {
+test('FrpdeckBridge refuses local service start/install/bootstrap when targeting non-loopback FRPDECK_URL', async () => {
   const bridge = new FrpdeckBridge(null, { targetUrl: 'http://192.168.1.99:17500' });
   await assert.rejects(() => bridge.startBackgroundService(), /远端主机/);
+  await assert.rejects(() => bridge.bootstrapService({ mode: 'release' }), /远端主机/);
   if (process.platform === 'linux') {
     await assert.rejects(() => bridge.installSystemdService(), /远端主机/);
+  }
+});
+
+test('Kernel bootstrap downloads release asset, enforces SHA256 verification, and resolves managed binary', async () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'frpdeck-boot-data-'));
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'frpdeck-boot-root-'));
+  const assetName = expectedAssetName();
+  const fakeBinary = Buffer.from('#!/bin/sh\necho "frpdeck mock help"\nexit 0\n', 'utf8');
+  const goodSha = crypto.createHash('sha256').update(fakeBinary).digest('hex');
+  let serveBadChecksum = false;
+
+  const mockGh = await makeMockServer((req, res) => {
+    if (req.url === '/repos/test/repo/releases/latest') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        tag_name: 'v0.1.0',
+        assets: [
+          { name: assetName, browser_download_url: `${mockGh.url}/dl/${assetName}` },
+          { name: 'SHA256SUMS.txt', browser_download_url: `${mockGh.url}/dl/SHA256SUMS.txt` },
+        ],
+      }));
+      return;
+    }
+    if (req.url === `/dl/${assetName}`) {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      res.end(fakeBinary);
+      return;
+    }
+    if (req.url === '/dl/SHA256SUMS.txt') {
+      const digest = serveBadChecksum ? '0'.repeat(64) : goodSha;
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(`${digest}  ${assetName}\n`);
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+
+  // Also test parseSha256Sums directly
+  const parsed = parseSha256Sums(`${goodSha}  dist/${assetName}\n`);
+  assert.equal(parsed.get(assetName), goodSha);
+
+  const bridge = new FrpdeckBridge(null, {
+    pluginRoot: tmpRoot,
+    dataDir: tmpData,
+    targetUrl: 'http://127.0.0.1:17500',
+    releaseRepo: 'test/repo',
+    releaseApiBase: mockGh.url,
+    skipExecCheck: process.platform === 'win32',
+  });
+
+  try {
+    // 1. Tampered SHA256 must fail and leave no installed binary
+    serveBadChecksum = true;
+    await assert.rejects(() => bridge.bootstrapService({ mode: 'release', startAfter: false }), /SHA256 校验失败/);
+    assert.equal(fs.existsSync(managedBinaryPath(tmpData)), false);
+
+    // 2. Valid SHA256 installs atomically into <dataDir>/bin/frpdeck and passes --help exec check
+    serveBadChecksum = false;
+    const out = await bridge.bootstrapService({ mode: 'release', startAfter: false });
+    assert.equal(out.bootstrap.method, 'release');
+    assert.equal(out.bootstrap.version, 'v0.1.0');
+    assert.equal(out.bootstrap.verifiedSha256, true);
+    assert.equal(out.bootstrap.sha256, goodSha);
+    assert.equal(out.binaryExists, true);
+    assert.equal(resolveFrpdeckBinary(tmpRoot, tmpData), managedBinaryPath(tmpData));
+  } finally {
+    await mockGh.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
 

@@ -24,5 +24,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$O
 echo "Building self-contained windows/amd64..."
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/frpdeck-windows-amd64.exe" ./cmd/frpdeck
 
+echo "Generating SHA256SUMS.txt..."
+(cd "$OUT_DIR" && sha256sum frpdeck-linux-amd64 frpdeck-linux-arm64 frpdeck-windows-amd64.exe > SHA256SUMS.txt)
+
 echo "Done! Self-contained artifacts in $OUT_DIR:"
 ls -lh "$OUT_DIR"
