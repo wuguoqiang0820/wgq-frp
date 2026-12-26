@@ -4,7 +4,11 @@
   "description": "FRP 远程部署、多账号 Hub 控制面、卸载备份恢复与内置内网穿透客户端",
   "type": "module",
   "scripts": {
-    "test": "node --test dsh/tests/*.test.mjs"
+    "lint:ui": "node scripts/lint-ui.mjs",
+    "test": "node scripts/lint-ui.mjs --quiet && node --test dsh/tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@wgq/workbench-ui": "github:wuguoqiang0820/workbench-ui-kit"
   },
   "engines": {
     "dsh": "^0.3.0-rc.1"

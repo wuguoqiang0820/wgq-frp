@@ -1,0 +1,13 @@
+{
+  "inlineJs": [
+    "dsh/client.js"
+  ],
+  "css": [
+    "internal/web/static/style.css"
+  ],
+  "prefix": "fd-",
+  "ignoreClasses": [
+    "fd-form-card"
+  ],
+  "strictColors": false
+}

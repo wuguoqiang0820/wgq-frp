@@ -4,3 +4,4 @@
 /internal/embedded/assets/frp-version.txt
 *.log
 .playwright-mcp/
+node_modules/
