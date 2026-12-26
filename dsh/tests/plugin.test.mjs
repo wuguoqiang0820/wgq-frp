@@ -509,3 +509,172 @@ test('Client bundle registers Plugin Detail slots (bundle.config, detail.badge, 
   assert.match(json, /Agent 工具开放/);
   assert.match(json, /fd-seg-tabs/);
 });
+
+test('FrpdeckBridge optional wgqAuth injection: exposes authHub in /meta and injects SSH & Hub credentials into upstream JSON without Go changes', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'frpdeck-auth-inject-'));
+  const token = 'frpdeck-auth-test-token';
+  fs.writeFileSync(path.join(tmpDir, 'api.token'), `${token}\n`, { mode: 0o600 });
+  const keyFile = path.join(tmpDir, 'id_ed25519_test');
+  fs.writeFileSync(keyFile, '-----BEGIN OPENSSH PRIVATE KEY-----\nTEST_FILE_KEY_PEM\n-----END OPENSSH PRIVATE KEY-----\n', { mode: 0o600 });
+
+  const received = [];
+  const upstream = await makeMockServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let json = null;
+      try { json = raw ? JSON.parse(raw) : null; } catch {}
+      if (req.url === '/api/v1/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, data: { status: 'ok' } }));
+        return;
+      }
+      received.push({ method: req.method, url: req.url, body: json });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, data: { echoed: json?.host || json?.username || 'ok' } }));
+    });
+  });
+
+  let unlocked = true;
+  let provideAuth = true;
+  const mockAuth = {
+    version: 1,
+    getStatus: () => ({ version: 1, state: unlocked ? 'unlocked' : 'locked', unlocked, expiresAt: unlocked ? Date.now() + 60000 : null }),
+    listSshHosts: () => [
+      { id: 's-pem', name: 'Prod PEM', host: '203.0.113.50', port: 2222, user: 'ubuntu', authMethods: ['key'], isDefault: true },
+      { id: 's-file', name: 'File Key Box', host: '203.0.113.51', port: 22, user: 'root', authMethods: ['keyPath'] },
+    ],
+    listAccounts: () => [
+      { id: 'a-hub', name: 'Main Hub', service: 'frp-hub', endpoint: 'https://203.0.113.50:8443', username: 'hubadmin', matchTier: 'exact-service' },
+      { id: 'a-gen', name: 'Generic Login', service: 'generic', endpoint: '', username: 'ops', matchTier: 'generic-compatible' },
+    ],
+    resolveSshHost: async (id, meta) => {
+      assert.equal(meta.consumer, 'dsh-frpdeck');
+      assert.equal(meta.origin, 'ui');
+      if (!unlocked) throw Object.assign(new Error('凭据中心已锁定'), { statusCode: 423, code: 'AUTH_LOCKED' });
+      if (id === 's-pem') {
+        return {
+          id, host: '203.0.113.50', port: 2222, user: 'ubuntu',
+          privateKey: '-----BEGIN KEY-----\nPEM_INLINE\n-----END KEY-----',
+          passphrase: 'pem-passphrase',
+          sudoPassword: 'vault-sudo-pass',
+          insecureIgnoreHostKey: true,
+        };
+      }
+      return { id, host: '203.0.113.51', port: 22, user: 'root', keyPath: keyFile, password: 'ssh-pw-fallback' };
+    },
+    resolveAccount: async (id, meta) => {
+      assert.equal(meta.consumer, 'dsh-frpdeck');
+      assert.equal(meta.origin, 'ui');
+      if (!unlocked) throw Object.assign(new Error('凭据中心已锁定'), { statusCode: 423, code: 'AUTH_LOCKED' });
+      if (id === 'a-hub') {
+        return { id, name: 'Main Hub', service: 'frp-hub', endpoint: 'https://203.0.113.50:8443', username: 'hubadmin', password: 'hub-secret-password' };
+      }
+      return { id, name: 'Generic Login', service: 'generic', endpoint: '', username: 'ops', password: 'gen-secret-password' };
+    },
+  };
+
+  let routeHandler = null;
+  const ctx = {
+    get(svc) {
+      if (svc === 'webServer') {
+        return { register(def) { routeHandler = def.handler; return () => { routeHandler = null; }; } };
+      }
+      if (svc === 'wgqAuth') return provideAuth ? mockAuth : undefined;
+      return null;
+    },
+  };
+
+  const bridge = new FrpdeckBridge(ctx, { dataDir: tmpDir, targetUrl: upstream.url });
+  bridge.start();
+  const proxyHost = await makeMockServer((req, res) => routeHandler(req, res));
+
+  try {
+    // 1. /meta exposes unlocked authHub with multi-SSH & multi-accounts, zero secrets
+    const meta1 = await httpRequest(`${proxyHost.url}/api/frpdeck/meta`);
+    assert.equal(meta1.status, 200);
+    assert.equal(meta1.json.data.authHub.available, true);
+    assert.equal(meta1.json.data.authHub.unlocked, true);
+    assert.equal(meta1.json.data.authHub.sshHosts.length, 2);
+    assert.equal(meta1.json.data.authHub.accounts.length, 2);
+
+    // 2. Deploy server with sshProfileId (PEM key + passphrase + sudo) -> injected & sshProfileId stripped
+    const deployRes = await httpRequest(`${proxyHost.url}/api/frpdeck/api/v1/deploy/server`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sshProfileId: 's-pem', name: 'Aliyun', bindPort: 7000, async: true }),
+    });
+    assert.equal(deployRes.status, 200);
+    assert.equal(received[0].url, '/api/v1/deploy/server');
+    assert.equal(received[0].body.sshProfileId, undefined);
+    assert.equal(received[0].body.host, '203.0.113.50');
+    assert.equal(received[0].body.sshPort, 2222);
+    assert.equal(received[0].body.sshUser, 'ubuntu');
+    assert.match(received[0].body.sshKey, /PEM_INLINE/);
+    assert.equal(received[0].body.sshKeyPass, 'pem-passphrase');
+    assert.equal(received[0].body.sudoPassword, 'vault-sudo-pass');
+    assert.equal(received[0].body.sshInsecure, true);
+
+    // 3. Test SSH with keyPath-backed profile -> reads PEM file cleanly on Host side
+    const testRes = await httpRequest(`${proxyHost.url}/api/frpdeck/api/v1/deploy/test-ssh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sshProfileId: 's-file' }),
+    });
+    assert.equal(testRes.status, 200);
+    assert.match(received[1].body.sshKey, /TEST_FILE_KEY_PEM/);
+    assert.equal(received[1].body.sshPassword, 'ssh-pw-fallback');
+
+    // 4. Hub login with accountProfileId (full URL endpoint) -> injects hubUrl/host/hubPort/username/password
+    const hubRes = await httpRequest(`${proxyHost.url}/api/frpdeck/api/v1/hub/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountProfileId: 'a-hub', host: '', hubPort: 0 }),
+    });
+    assert.equal(hubRes.status, 200);
+    assert.equal(received[2].body.accountProfileId, undefined);
+    assert.equal(received[2].body.hubUrl, 'https://203.0.113.50:8443');
+    assert.equal(received[2].body.host, '203.0.113.50');
+    assert.equal(received[2].body.hubPort, 8443);
+    assert.equal(received[2].body.username, 'hubadmin');
+    assert.equal(received[2].body.password, 'hub-secret-password');
+
+    // 5. Manual request without sshProfileId passes through unchanged
+    const manualRes = await httpRequest(`${proxyHost.url}/api/frpdeck/api/v1/deploy/uninstall`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: '1.2.3.4', sshPort: 22, sshUser: 'root', sshPassword: 'manual-pw' }),
+    });
+    assert.equal(manualRes.status, 200);
+    assert.equal(received[3].body.host, '1.2.3.4');
+    assert.equal(received[3].body.sshPassword, 'manual-pw');
+
+    // 6. Locked vault -> 423 AUTH_LOCKED
+    unlocked = false;
+    const lockedRes = await httpRequest(`${proxyHost.url}/api/frpdeck/api/v1/hub/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sshProfileId: 's-pem', username: 'u1', password: 'p1' }),
+    });
+    assert.equal(lockedRes.status, 423);
+    assert.equal(lockedRes.json.code, 'AUTH_LOCKED');
+
+    // 7. Uninstalled @wgq/dsh-auth -> /meta degrades cleanly and profileId returns 503
+    provideAuth = false;
+    const meta2 = await httpRequest(`${proxyHost.url}/api/frpdeck/meta`);
+    assert.equal(meta2.json.data.authHub.available, false);
+    const unavailRes = await httpRequest(`${proxyHost.url}/api/frpdeck/api/v1/deploy/test-ssh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sshProfileId: 's-pem' }),
+    });
+    assert.equal(unavailRes.status, 503);
+    assert.equal(unavailRes.json.code, 'AUTH_UNAVAILABLE');
+  } finally {
+    bridge.dispose();
+    await proxyHost.close();
+    await upstream.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

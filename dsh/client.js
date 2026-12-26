@@ -983,11 +983,55 @@ window.__ModuleLoader__.load({
             h('button', { type: 'submit', className: 'fd-btn fd-btn-primary fd-btn-xs', style: { marginTop: '4px' } }, '更新密码'))) : null);
     }
 
+    // ---------- Optional Decoupled @wgq/dsh-auth Pickers ----------
+    function AuthHubSshPicker({ authHub, value, onChange, onRefresh }) {
+      if (!authHub || !authHub.available) return null;
+      const hosts = Array.isArray(authHub.sshHosts) ? authHub.sshHosts : [];
+      const selected = hosts.find(x => x.id === value) || null;
+      return h('div', { className: 'fd-subcard', style: { marginBottom: '12px' } },
+        h('div', { className: 'fd-row fd-between', style: { marginBottom: '6px' } },
+          h('span', { className: 'fd-label', style: { marginBottom: 0 } }, '从凭据中心选择 SSH 云服务器（支持多台切换 · 浏览器零明文）'),
+          onRefresh ? h('button', { type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', onClick: onRefresh }, '刷新') : null),
+        authHub.unlocked
+          ? h('div', null,
+            h('select', { className: 'fd-select', value: value || '', onChange: e => onChange(e.target.value) },
+              h('option', { value: '' }, '手动填写 SSH 连接信息'),
+              hosts.map(item => h('option', { key: item.id, value: item.id },
+                `${item.name} (${item.user}@${item.host}:${item.port})${item.isDefault ? ' ★默认' : ''}${item.authMethods && item.authMethods.length ? ` · ${item.authMethods.join('/')}` : ''}`))),
+            selected
+              ? h('div', { className: 'fd-muted fd-mono fd-xs', style: { marginTop: '6px' } },
+                `已选主机：${selected.name} (${selected.user}@${selected.host}:${selected.port}) · 密码/私钥将在服务端安全注入`)
+              : (hosts.length === 0 ? h('div', { className: 'fd-muted fd-xs', style: { marginTop: '6px' } }, '凭据中心已解锁，但尚未录入 SSH 服务器。') : null))
+          : h('div', { className: 'fd-muted fd-xs' }, '已检测到凭据中心（当前未解锁）：请先在左侧「凭据中心」主密码登录后点击刷新，或在下方手动填写。'));
+    }
+
+    function AuthHubAccountPicker({ authHub, value, onChange, onRefresh }) {
+      if (!authHub || !authHub.available) return null;
+      const accounts = Array.isArray(authHub.accounts) ? authHub.accounts : [];
+      const selected = accounts.find(x => x.id === value) || null;
+      return h('div', { className: 'fd-subcard', style: { marginBottom: '12px' } },
+        h('div', { className: 'fd-row fd-between', style: { marginBottom: '6px' } },
+          h('span', { className: 'fd-label', style: { marginBottom: 0 } }, '从凭据中心选择登录账号（专属 / 通用满足字段均可选用）'),
+          onRefresh ? h('button', { type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', onClick: onRefresh }, '刷新') : null),
+        authHub.unlocked
+          ? h('div', null,
+            h('select', { className: 'fd-select', value: value || '', onChange: e => onChange(e.target.value) },
+              h('option', { value: '' }, '手动输入用户名与密码'),
+              accounts.map(a => h('option', { key: a.id, value: a.id },
+                `${a.matchTier === 'exact-service' ? '[专属] ' : '[通用可用] '}${a.name} (${a.username}${a.endpoint ? ` @ ${a.endpoint}` : ''})${a.isDefault ? ' ★默认' : ''}`))),
+            selected
+              ? h('div', { className: 'fd-muted fd-mono fd-xs', style: { marginTop: '6px' } },
+                `将由凭据中心在服务端安全注入：${selected.username}${selected.endpoint ? ` @ ${selected.endpoint}` : ''}（浏览器不接触明文密码）`)
+              : (accounts.length === 0 ? h('div', { className: 'fd-muted fd-xs', style: { marginTop: '6px' } }, '凭据中心暂无包含用户名与密码的可用账号。') : null))
+          : h('div', { className: 'fd-muted fd-xs' }, '已检测到凭据中心（当前未解锁）：请先在左侧「凭据中心」主密码登录后点击刷新，或在下方手动填写。'));
+    }
+
     // ---------- Deploy & Backup Restore Tab ----------
     function DeployTab({ store, initialPrefill, onConsumePrefill, onOpenHubLogin, onOpenSSHReg, onOpenSSHUninstall, onOpenViewer, onGotoNode, notify }) {
       const [target, setTarget] = useState('ssh');
       const [deployMode, setDeployMode] = useState('fresh');
       const [backupId, setBackupId] = useState('');
+      const [sshProfileId, setSshProfileId] = useState('');
       const [name, setName] = useState('');
       const [host, setHost] = useState('');
       const [sshPort, setSshPort] = useState('22');
@@ -1037,6 +1081,13 @@ window.__ModuleLoader__.load({
       const restoreMode = !local && deployMode === 'restore';
       const selectedBackup = restoreMode ? store.backups.find(b => b.id === backupId) : null;
       const emb = store.meta?.embedded;
+      const authHub = store.meta?.authHub || null;
+      const selectedAuthSsh = !local && authHub?.unlocked
+        ? (authHub.sshHosts || []).find(s => s.id === sshProfileId) || null
+        : null;
+      const effectiveHost = selectedAuthSsh ? selectedAuthSsh.host : host.trim();
+      const effectiveSshPort = selectedAuthSsh ? (selectedAuthSsh.port || 22) : (Number(sshPort) || 22);
+      const effectiveSshUser = selectedAuthSsh ? (selectedAuthSsh.user || 'root') : (sshUser.trim() || 'root');
 
       useEffect(() => {
         if (restoreMode && !backupId && store.backups.length === 1) {
@@ -1054,15 +1105,22 @@ window.__ModuleLoader__.load({
         const useBak = restoreMode && Boolean(backupId);
         const skipInit = local || (useBak && selectedBackup && selectedBackup.hubEnabled);
         return {
-          name: name.trim(),
-          host: host.trim(),
-          sshPort: Number(sshPort) || 22,
-          sshUser: sshUser.trim() || 'root',
-          sshPassword,
-          sudoPassword,
-          sshKey: sshKey.trim(),
-          sshKeyPass,
-          sshInsecure,
+          name: name.trim() || (selectedAuthSsh ? selectedAuthSsh.name : ''),
+          ...(selectedAuthSsh
+            ? {
+                sshProfileId: selectedAuthSsh.id,
+                sudoPassword,
+              }
+            : {
+                host: host.trim(),
+                sshPort: Number(sshPort) || 22,
+                sshUser: sshUser.trim() || 'root',
+                sshPassword,
+                sudoPassword,
+                sshKey: sshKey.trim(),
+                sshKeyPass,
+                sshInsecure,
+              }),
           saveSsh,
           bindPort: useBak ? 0 : (Number(bindPort) || 7000),
           dashboardPort: useBak ? 0 : (Number(mgmtPort) || 7500),
@@ -1139,13 +1197,13 @@ window.__ModuleLoader__.load({
 
       async function handleTestSSH() {
         const body = buildPayload();
-        if (!body.local && !body.host) { notify('请先填写服务器 IP / 域名', 'err'); return; }
+        if (!body.local && !body.host && !body.sshProfileId) { notify('请先填写服务器 IP / 域名（或从凭据中心选择 SSH 主机）', 'err'); return; }
         setScanBusy(true);
         setScanInfo(null);
         try {
           const info = await apiFetch(`${API}/deploy/test-ssh`, { method: 'POST', body });
           setScanInfo({ ok: true, info });
-          notify(body.local ? `本机探查完成 (${info.os}/${info.arch})` : `SSH 连接成功：${info.user}@${body.host} (${info.os}/${info.arch})`, 'ok');
+          notify(body.local ? `本机探查完成 (${info.os}/${info.arch})` : `SSH 连接成功：${info.user}@${effectiveHost} (${info.os}/${info.arch})`, 'ok');
         } catch (err) {
           setScanInfo({ ok: false, error: err.message });
           notify(err.message, 'err');
@@ -1197,7 +1255,7 @@ window.__ModuleLoader__.load({
       }
 
       const scan = scanInfo?.info?.scan;
-      const sameHostRestore = selectedBackup && selectedBackup.sourceHost && host.trim().toLowerCase() === selectedBackup.sourceHost.toLowerCase();
+      const sameHostRestore = selectedBackup && selectedBackup.sourceHost && effectiveHost.toLowerCase() === selectedBackup.sourceHost.toLowerCase();
 
       return h('div', { className: 'fd-stack' },
         emb && emb.frpVersion && (emb.frps || []).length
@@ -1223,34 +1281,35 @@ window.__ModuleLoader__.load({
           h('div', { className: 'fd-step-head', style: { marginTop: '18px' } },
             h('span', { className: 'fd-step-num' }, '2'),
             h('h4', null, '连接信息')),
+          !local ? h(AuthHubSshPicker, { authHub, value: sshProfileId, onChange: setSshProfileId, onRefresh: refreshAll }) : null,
           h('div', { className: 'fd-grid-2' },
             h('label', { className: 'fd-field' },
               h('span', { className: 'fd-label' }, '节点备注名（可选）'),
-              h('input', { className: 'fd-input', placeholder: '如：阿里云-华南', value: name, onChange: e => setName(e.target.value) })),
-            h('label', { className: 'fd-field' },
+              h('input', { className: 'fd-input', placeholder: selectedAuthSsh ? `留空使用「${selectedAuthSsh.name}」` : '如：阿里云-华南', value: name, onChange: e => setName(e.target.value) })),
+            !selectedAuthSsh ? h('label', { className: 'fd-field' },
               h('span', { className: 'fd-label' }, local ? '本机对外地址（可选）' : '目标服务器 IP / 域名 *'),
-              h('input', { className: 'fd-input', required: !local, placeholder: local ? '留空用 127.0.0.1' : '如：1.2.3.4', value: host, onChange: e => setHost(e.target.value) })),
-            !local ? h('label', { className: 'fd-field' },
+              h('input', { className: 'fd-input', required: !local, placeholder: local ? '留空用 127.0.0.1' : '如：1.2.3.4', value: host, onChange: e => setHost(e.target.value) })) : null,
+            !local && !selectedAuthSsh ? h('label', { className: 'fd-field' },
               h('span', { className: 'fd-label' }, 'SSH 端口'),
               h('input', { className: 'fd-input', type: 'number', value: sshPort, onChange: e => setSshPort(e.target.value) })) : null,
-            !local ? h('label', { className: 'fd-field' },
+            !local && !selectedAuthSsh ? h('label', { className: 'fd-field' },
               h('span', { className: 'fd-label' }, 'SSH 用户名'),
               h('input', { className: 'fd-input', value: sshUser, onChange: e => setSshUser(e.target.value) })) : null,
-            !local ? h('label', { className: 'fd-field' },
+            !local && !selectedAuthSsh ? h('label', { className: 'fd-field' },
               h('span', { className: 'fd-label' }, 'SSH 密码（或下方选私钥）'),
               h('input', { className: 'fd-input', type: 'password', value: sshPassword, onChange: e => setSshPassword(e.target.value) })) : null,
             h('label', { className: 'fd-field' },
-              h('span', { className: 'fd-label' }, local ? 'Sudo 密码（非 root 且非免密时）' : 'Sudo 密码（留空默认同 SSH 密码）'),
+              h('span', { className: 'fd-label' }, local ? 'Sudo 密码（非 root 且非免密时）' : (selectedAuthSsh ? 'Sudo 密码覆盖（留空沿用凭据中心）' : 'Sudo 密码（留空默认同 SSH 密码）')),
               h('input', { className: 'fd-input', type: 'password', value: sudoPassword, onChange: e => setSudoPassword(e.target.value) }))),
 
-          !local ? h(SshKeyField, { value: sshKey, passphrase: sshKeyPass, onChangeKey: setSshKey, onChangePass: setSshKeyPass }) : null,
+          !local && !selectedAuthSsh ? h(SshKeyField, { value: sshKey, passphrase: sshKeyPass, onChangeKey: setSshKey, onChangePass: setSshKeyPass }) : null,
 
           h('div', { className: 'fd-row', style: { marginTop: '10px' } },
-            !local ? h('label', { className: 'fd-check' },
+            !local && !selectedAuthSsh ? h('label', { className: 'fd-check' },
               h('input', { type: 'checkbox', checked: sshInsecure, onChange: e => setSshInsecure(e.target.checked) }), '跳过主机密钥校验') : null,
             h('label', { className: 'fd-check' },
               h('input', { type: 'checkbox', checked: saveSsh, onChange: e => setSaveSsh(e.target.checked) }),
-              local ? '加密保存 sudo 密码' : '可选：加密保存 SSH 凭证')),
+              local ? '加密保存 sudo 密码' : '可选：加密保存 SSH 凭证到 frpdeck')),
 
           !local ? h('div', { style: { marginTop: '18px' } },
             h('div', { className: 'fd-step-head' },
@@ -1373,9 +1432,9 @@ window.__ModuleLoader__.load({
               scan.alreadyDeployed ? h('div', { className: 'fd-alert fd-alert-err' },
                 h('strong', null, '目标机已经部署了 frps / frpdeck 服务端，不可重复部署（未修改任何文件）'),
                 h('div', { className: 'fd-actions', style: { marginTop: '8px' } },
-                  h('button', { type: 'button', className: 'fd-btn fd-btn-primary fd-btn-xs', onClick: () => onOpenHubLogin({ host, hubPort: Number(mgmtPort) || 7500, name }) }, '账密登录'),
-                  h('button', { type: 'button', className: 'fd-btn fd-btn-xs', onClick: () => onOpenSSHReg({ host, sshPort: Number(sshPort) || 22, sshUser, name }) }, 'SSH 注册账号'),
-                  h('button', { type: 'button', className: 'fd-btn fd-btn-danger fd-btn-xs', onClick: () => onOpenSSHUninstall({ host, sshPort: Number(sshPort) || 22, sshUser }) }, 'SSH 卸载回收'))) : null,
+                  h('button', { type: 'button', className: 'fd-btn fd-btn-primary fd-btn-xs', onClick: () => onOpenHubLogin({ host: effectiveHost, hubPort: Number(mgmtPort) || 7500, name: name || selectedAuthSsh?.name || '' }) }, '账密登录'),
+                  h('button', { type: 'button', className: 'fd-btn fd-btn-xs', onClick: () => onOpenSSHReg({ host: effectiveHost, sshPort: effectiveSshPort, sshUser: effectiveSshUser, sshProfileId: selectedAuthSsh?.id || '', name: name || selectedAuthSsh?.name || '' }) }, 'SSH 注册账号'),
+                  h('button', { type: 'button', className: 'fd-btn fd-btn-danger fd-btn-xs', onClick: () => onOpenSSHUninstall({ host: effectiveHost, sshPort: effectiveSshPort, sshUser: effectiveSshUser, sshProfileId: selectedAuthSsh?.id || '' }) }, 'SSH 卸载回收'))) : null,
               (scan.summary || []).length ? h(TerminalBox, { title: '探查摘要', text: scan.summary.join('\n') }) : null,
               h('div', { className: 'fd-muted fd-xs', style: { marginTop: '6px' } }, scan.methods || ''))
               : h('div', { className: 'fd-alert fd-alert-warn' }, scanInfo.info?.scanError || '目标机无 systemd，未执行探查'))) : null,
@@ -1408,7 +1467,7 @@ window.__ModuleLoader__.load({
             deployResult.hubEnabled && !deployResult.registeredUser && deployResult.restoredFromBackup
               ? h('button', { type: 'button', className: 'fd-btn fd-btn-xs', onClick: () => onOpenHubLogin({ id: deployResult.nodeId, host: deployResult.host, hubPort: deployResult.hubPort || 7500, name: deployResult.name, hubCertFingerprint: deployResult.hubCertFingerprint || '' }) }, '用原账号密码登录')
               : null,
-            deployResult.hubEnabled ? h('button', { type: 'button', className: 'fd-btn fd-btn-xs', onClick: () => onOpenSSHReg({ id: deployResult.nodeId, host: deployResult.host, sshPort: Number(sshPort) || 22, sshUser, name: deployResult.name }) }, '通过 SSH 注册账号') : null)) : null);
+            deployResult.hubEnabled ? h('button', { type: 'button', className: 'fd-btn fd-btn-xs', onClick: () => onOpenSSHReg({ id: deployResult.nodeId, host: deployResult.host, sshPort: effectiveSshPort, sshUser: effectiveSshUser, sshProfileId: selectedAuthSsh?.id || '', name: deployResult.name }) }, '通过 SSH 注册账号') : null)) : null);
     }
 
     // ---------- Clients & Tunnels Tab ----------
@@ -2002,6 +2061,8 @@ window.__ModuleLoader__.load({
         // ---------- Modals ----------
         modal?.type === 'hub-login' ? h(HubLoginModal, {
           prefill: modal.prefill || {},
+          authHub: meta?.authHub || null,
+          onRefreshAuth: refreshAll,
           onClose: () => setModal(null),
           onSuccess: async res => {
             setModal(null);
@@ -2015,6 +2076,8 @@ window.__ModuleLoader__.load({
 
         modal?.type === 'ssh-reg' ? h(SSHRegisterModal, {
           prefill: modal.prefill || {},
+          authHub: meta?.authHub || null,
+          onRefreshAuth: refreshAll,
           onClose: () => setModal(null),
           onSuccess: async res => {
             setModal(null);
@@ -2027,6 +2090,8 @@ window.__ModuleLoader__.load({
 
         modal?.type === 'ssh-uninstall' ? h(SSHUninstallModal, {
           prefill: modal.prefill || {},
+          authHub: meta?.authHub || null,
+          onRefreshAuth: refreshAll,
           onClose: () => setModal(null),
           onDone: async (uninstHost) => {
             if (modal.prefill?.id && selectedNodeId === modal.prefill.id) setSelectedNodeId(null);
@@ -2080,7 +2145,8 @@ window.__ModuleLoader__.load({
     }
 
     // ---------- Modal Components ----------
-    function HubLoginModal({ prefill, onClose, onSuccess, notify }) {
+    function HubLoginModal({ prefill, authHub, onRefreshAuth, onClose, onSuccess, notify }) {
+      const [accountProfileId, setAccountProfileId] = useState('');
       const [host, setHost] = useState(prefill.host || '');
       const [hubPort, setHubPort] = useState(String(prefill.hubPort || 7500));
       const [name, setName] = useState(prefill.name || '');
@@ -2089,21 +2155,37 @@ window.__ModuleLoader__.load({
       const [password, setPassword] = useState('');
       const [busy, setBusy] = useState(false);
 
+      const selectedAccount = authHub?.unlocked
+        ? (authHub.accounts || []).find(a => a.id === accountProfileId) || null
+        : null;
+      const accountSuppliesEndpoint = Boolean(selectedAccount && selectedAccount.endpoint);
+      const lockedToNode = Boolean(prefill.id || prefill.nodeId);
+
       async function submit(e) {
         e.preventDefault();
         setBusy(true);
         try {
+          const body = selectedAccount
+            ? {
+                accountProfileId: selectedAccount.id,
+                nodeId: prefill.id || prefill.nodeId || '',
+                host: lockedToNode ? host.trim() : (accountSuppliesEndpoint ? '' : host.trim()),
+                hubPort: lockedToNode ? (Number(hubPort) || 7500) : (accountSuppliesEndpoint ? 0 : (Number(hubPort) || 7500)),
+                name: name.trim(),
+                certFingerprint: certFp.trim(),
+              }
+            : {
+                nodeId: prefill.id || prefill.nodeId || '',
+                host: host.trim(),
+                hubPort: Number(hubPort) || 7500,
+                name: name.trim(),
+                certFingerprint: certFp.trim(),
+                username: username.trim(),
+                password,
+              };
           const res = await apiFetch(`${API}/hub/login`, {
             method: 'POST',
-            body: {
-              nodeId: prefill.id || prefill.nodeId || '',
-              host: host.trim(),
-              hubPort: Number(hubPort) || 7500,
-              name: name.trim(),
-              certFingerprint: certFp.trim(),
-              username: username.trim(),
-              password,
-            },
+            body,
           });
           onSuccess(res);
         } catch (err) { notify(err.message, 'err'); }
@@ -2112,19 +2194,25 @@ window.__ModuleLoader__.load({
 
       return h(Modal, { title: '账号密码登录远程服务端', subtitle: '使用已注册的 Hub 账号接入并自动获取个人 FRPC 凭据', onClose },
         h('form', { onSubmit: submit },
+          h(AuthHubAccountPicker, { authHub, value: accountProfileId, onChange: setAccountProfileId, onRefresh: onRefreshAuth }),
           h('div', { className: 'fd-grid-2' },
-            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '服务器 IP / 域名 *'), h('input', { className: 'fd-input', required: true, value: host, onChange: e => setHost(e.target.value) })),
-            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'Hub 管理端口'), h('input', { className: 'fd-input', type: 'number', value: hubPort, onChange: e => setHubPort(e.target.value) })),
-            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '节点备注名（可选）'), h('input', { className: 'fd-input', value: name, onChange: e => setName(e.target.value) })),
+            !(selectedAccount && !lockedToNode && accountSuppliesEndpoint)
+              ? h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '服务器 IP / 域名 *'), h('input', { className: 'fd-input', required: true, value: host, onChange: e => setHost(e.target.value) }))
+              : null,
+            !(selectedAccount && !lockedToNode && accountSuppliesEndpoint)
+              ? h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'Hub 管理端口'), h('input', { className: 'fd-input', type: 'number', value: hubPort, onChange: e => setHubPort(e.target.value) }))
+              : null,
+            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '节点备注名（可选）'), h('input', { className: 'fd-input', placeholder: selectedAccount ? `留空使用「${selectedAccount.name}」` : '', value: name, onChange: e => setName(e.target.value) })),
             h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'TLS 指纹（可选，留空首次自动信任）'), h('input', { className: 'fd-input fd-mono', value: certFp, onChange: e => setCertFp(e.target.value) })),
-            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '用户名 *'), h('input', { className: 'fd-input', required: true, value: username, onChange: e => setUsername(e.target.value) })),
-            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '密码 *'), h('input', { className: 'fd-input', type: 'password', required: true, value: password, onChange: e => setPassword(e.target.value) }))),
+            !selectedAccount ? h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '用户名 *'), h('input', { className: 'fd-input', required: true, value: username, onChange: e => setUsername(e.target.value) })) : null,
+            !selectedAccount ? h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '密码 *'), h('input', { className: 'fd-input', type: 'password', required: true, value: password, onChange: e => setPassword(e.target.value) })) : null),
           h('div', { className: 'fd-modal-foot' },
             h('button', { type: 'button', className: 'fd-btn fd-btn-ghost', onClick: onClose }, '取消'),
-            h('button', { type: 'submit', className: 'fd-btn fd-btn-primary', disabled: busy }, busy ? '登录中…' : '登录并接入'))));
+            h('button', { type: 'submit', className: 'fd-btn fd-btn-primary', disabled: busy }, busy ? '登录中…' : (selectedAccount ? '使用所选凭据登录' : '登录并接入')))));
     }
 
-    function SSHRegisterModal({ prefill, onClose, onSuccess, notify }) {
+    function SSHRegisterModal({ prefill, authHub, onRefreshAuth, onClose, onSuccess, notify }) {
+      const [sshProfileId, setSshProfileId] = useState(prefill.sshProfileId || '');
       const [host, setHost] = useState(prefill.host || '');
       const [sshPort, setSshPort] = useState(String(prefill.sshPort || 22));
       const [sshUser, setSshUser] = useState(prefill.sshUser || 'root');
@@ -2139,28 +2227,40 @@ window.__ModuleLoader__.load({
       const [confirm, setConfirm] = useState('');
       const [busy, setBusy] = useState(false);
 
+      const selectedAuthSsh = authHub?.unlocked
+        ? (authHub.sshHosts || []).find(s => s.id === sshProfileId) || null
+        : null;
+
       async function submit(e) {
         e.preventDefault();
         if (password !== confirm) { notify('两次输入的密码不一致', 'err'); return; }
         setBusy(true);
         try {
+          const body = {
+            nodeId: prefill.id || prefill.nodeId || '',
+            name: prefill.name || (selectedAuthSsh ? selectedAuthSsh.name : ''),
+            ...(selectedAuthSsh
+              ? {
+                  sshProfileId: selectedAuthSsh.id,
+                  sudoPassword,
+                }
+              : {
+                  host: host.trim(),
+                  sshPort: Number(sshPort) || 22,
+                  sshUser: sshUser.trim() || 'root',
+                  sshPassword,
+                  sudoPassword,
+                  sshKey: sshKey.trim(),
+                  sshKeyPass,
+                  sshInsecure,
+                }),
+            role,
+            username: username.trim(),
+            password,
+          };
           const res = await apiFetch(`${API}/hub/register`, {
             method: 'POST',
-            body: {
-              nodeId: prefill.id || prefill.nodeId || '',
-              name: prefill.name || '',
-              host: host.trim(),
-              sshPort: Number(sshPort) || 22,
-              sshUser: sshUser.trim() || 'root',
-              sshPassword,
-              sudoPassword,
-              sshKey: sshKey.trim(),
-              sshKeyPass,
-              sshInsecure,
-              role,
-              username: username.trim(),
-              password,
-            },
+            body,
           });
           onSuccess(res);
         } catch (err) { notify(err.message, 'err'); }
@@ -2169,12 +2269,13 @@ window.__ModuleLoader__.load({
 
       return h(Modal, { title: '通过 SSH 注册远程服务端账号', subtitle: '支持创建管理员（可运维配置）或普通用户（仅穿透）', wide: true, onClose },
         h('form', { onSubmit: submit },
+          h(AuthHubSshPicker, { authHub, value: sshProfileId, onChange: setSshProfileId, onRefresh: onRefreshAuth }),
           h('div', { className: 'fd-grid-2' },
-            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '服务器 IP / 域名 *'), h('input', { className: 'fd-input', required: true, value: host, onChange: e => setHost(e.target.value) })),
-            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'SSH 端口'), h('input', { className: 'fd-input', type: 'number', value: sshPort, onChange: e => setSshPort(e.target.value) })),
-            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'SSH 用户名'), h('input', { className: 'fd-input', value: sshUser, onChange: e => setSshUser(e.target.value) })),
-            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'SSH 密码（或下方选私钥）'), h('input', { className: 'fd-input', type: 'password', value: sshPassword, onChange: e => setSshPassword(e.target.value) })),
-            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'Sudo 密码（可选）'), h('input', { className: 'fd-input', type: 'password', value: sudoPassword, onChange: e => setSudoPassword(e.target.value) })),
+            !selectedAuthSsh ? h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '服务器 IP / 域名 *'), h('input', { className: 'fd-input', required: true, value: host, onChange: e => setHost(e.target.value) })) : null,
+            !selectedAuthSsh ? h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'SSH 端口'), h('input', { className: 'fd-input', type: 'number', value: sshPort, onChange: e => setSshPort(e.target.value) })) : null,
+            !selectedAuthSsh ? h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'SSH 用户名'), h('input', { className: 'fd-input', value: sshUser, onChange: e => setSshUser(e.target.value) })) : null,
+            !selectedAuthSsh ? h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'SSH 密码（或下方选私钥）'), h('input', { className: 'fd-input', type: 'password', value: sshPassword, onChange: e => setSshPassword(e.target.value) })) : null,
+            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, selectedAuthSsh ? 'Sudo 密码覆盖（可选）' : 'Sudo 密码（可选）'), h('input', { className: 'fd-input', type: 'password', value: sudoPassword, onChange: e => setSudoPassword(e.target.value) })),
             h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '账号角色 *'),
               h('select', { className: 'fd-select', value: role, onChange: e => setRole(e.target.value) },
                 h('option', { value: 'admin' }, '管理员（可配置/运维服务器与管理账号）'),
@@ -2182,14 +2283,15 @@ window.__ModuleLoader__.load({
             h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '新用户名 *'), h('input', { className: 'fd-input', required: true, minLength: 2, value: username, onChange: e => setUsername(e.target.value) })),
             h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '新密码（至少 6 位）*'), h('input', { className: 'fd-input', type: 'password', required: true, minLength: 6, autoComplete: 'new-password', value: password, onChange: e => setPassword(e.target.value) })),
             h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '确认密码 *'), h('input', { className: 'fd-input', type: 'password', required: true, minLength: 6, autoComplete: 'new-password', value: confirm, onChange: e => setConfirm(e.target.value) }))),
-          h(SshKeyField, { value: sshKey, passphrase: sshKeyPass, onChangeKey: setSshKey, onChangePass: setSshKeyPass }),
-          h('label', { className: 'fd-check', style: { marginTop: '8px' } }, h('input', { type: 'checkbox', checked: sshInsecure, onChange: e => setSshInsecure(e.target.checked) }), '跳过 SSH 主机密钥校验'),
+          !selectedAuthSsh ? h(SshKeyField, { value: sshKey, passphrase: sshKeyPass, onChangeKey: setSshKey, onChangePass: setSshKeyPass }) : null,
+          !selectedAuthSsh ? h('label', { className: 'fd-check', style: { marginTop: '8px' } }, h('input', { type: 'checkbox', checked: sshInsecure, onChange: e => setSshInsecure(e.target.checked) }), '跳过 SSH 主机密钥校验') : null,
           h('div', { className: 'fd-modal-foot' },
             h('button', { type: 'button', className: 'fd-btn fd-btn-ghost', onClick: onClose }, '取消'),
             h('button', { type: 'submit', className: 'fd-btn fd-btn-primary', disabled: busy }, busy ? '注册中…' : '通过 SSH 注册并登录'))));
     }
 
-    function SSHUninstallModal({ prefill, onClose, onDone, onRestoreAfterUninstall, notify }) {
+    function SSHUninstallModal({ prefill, authHub, onRefreshAuth, onClose, onDone, onRestoreAfterUninstall, notify }) {
+      const [sshProfileId, setSshProfileId] = useState(prefill.sshProfileId || '');
       const [host, setHost] = useState(prefill.host || '');
       const [sshPort, setSshPort] = useState(String(prefill.sshPort || 22));
       const [sshUser, setSshUser] = useState(prefill.sshUser || 'root');
@@ -2209,11 +2311,19 @@ window.__ModuleLoader__.load({
 
       useEffect(() => () => { if (stopRef.current) stopRef.current(); }, []);
 
+      const selectedAuthSsh = authHub?.unlocked
+        ? (authHub.sshHosts || []).find(s => s.id === sshProfileId) || null
+        : null;
+      const effectiveHost = selectedAuthSsh ? selectedAuthSsh.host : host.trim();
+      const effectivePort = selectedAuthSsh ? (selectedAuthSsh.port || 22) : (Number(sshPort) || 22);
+      const effectiveUser = selectedAuthSsh ? (selectedAuthSsh.user || 'root') : (sshUser.trim() || 'root');
+
       async function submit(e) {
         e.preventDefault();
+        const targetLabel = selectedAuthSsh ? `${selectedAuthSsh.name} (${selectedAuthSsh.host})` : effectiveHost;
         const msg = autoBackup
-          ? `确认通过 SSH 卸载回收 ${host} 上的 frps 与 frpdeck-hub？卸载前将自动加密备份配置与账号到本机。`
-          : `确认不备份直接删除 ${host} 上的 frps 与 frpdeck-hub？`;
+          ? `确认通过 SSH 卸载回收 ${targetLabel} 上的 frps 与 frpdeck-hub？卸载前将自动加密备份配置与账号到本机。`
+          : `确认不备份直接删除 ${targetLabel} 上的 frps 与 frpdeck-hub？`;
         if (!window.confirm(msg)) return;
         setBusy(true);
         setStatus('running');
@@ -2224,15 +2334,22 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: {
               nodeId: prefill.id || prefill.nodeId || '',
-              host: host.trim(),
-              sshPort: Number(sshPort) || 22,
-              sshUser: sshUser.trim() || 'root',
-              sshPassword,
-              sudoPassword,
+              ...(selectedAuthSsh
+                ? {
+                    sshProfileId: selectedAuthSsh.id,
+                    sudoPassword,
+                  }
+                : {
+                    host: host.trim(),
+                    sshPort: Number(sshPort) || 22,
+                    sshUser: sshUser.trim() || 'root',
+                    sshPassword,
+                    sudoPassword,
+                    sshKey: sshKey.trim(),
+                    sshKeyPass,
+                    sshInsecure,
+                  }),
               serviceName: serviceName.trim(),
-              sshKey: sshKey.trim(),
-              sshKeyPass,
-              sshInsecure,
               skipBackup: !autoBackup,
               backupName: backupName.trim(),
               async: true,
@@ -2246,7 +2363,7 @@ window.__ModuleLoader__.load({
               if (d.status === 'success') {
                 setStatus('success');
                 setResult(d.result || {});
-                onDone(host.trim(), d.result || {}, { sshPort: Number(sshPort) || 22, sshUser: sshUser.trim() || 'root' });
+                onDone(effectiveHost, d.result || {}, { sshPort: effectivePort, sshUser: effectiveUser });
               } else {
                 setStatus('failed');
                 setLog(prev => `${prev}\n[ERROR] ${d.error || '未知错误'}\n`);
@@ -2263,18 +2380,19 @@ window.__ModuleLoader__.load({
 
       return h(Modal, { title: 'SSH 卸载回收远程 FRPS', subtitle: '卸载前默认自动加密备份原配置、账号与 TLS 证书到本机', wide: true, onClose },
         h('div', { className: 'fd-alert fd-alert-warn' },
-          '卸载回收必须显式提供 SSH 认证信息。卸载后可在原机或新服务器一键恢复。'),
+          '卸载回收必须显式提供 SSH 认证信息（或从已解锁的凭据中心选择主机）。卸载后可在原机或新服务器一键恢复。'),
         h('form', { onSubmit: submit },
+          h(AuthHubSshPicker, { authHub, value: sshProfileId, onChange: setSshProfileId, onRefresh: onRefreshAuth }),
           h('div', { className: 'fd-grid-2' },
-            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '目标服务器 IP / 域名 *'), h('input', { className: 'fd-input', required: true, value: host, onChange: e => setHost(e.target.value) })),
-            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'SSH 端口'), h('input', { className: 'fd-input', type: 'number', value: sshPort, onChange: e => setSshPort(e.target.value) })),
-            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'SSH 用户名'), h('input', { className: 'fd-input', value: sshUser, onChange: e => setSshUser(e.target.value) })),
-            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'SSH 密码（或下方选私钥）'), h('input', { className: 'fd-input', type: 'password', value: sshPassword, onChange: e => setSshPassword(e.target.value) })),
-            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'Sudo 密码（可选）'), h('input', { className: 'fd-input', type: 'password', value: sudoPassword, onChange: e => setSudoPassword(e.target.value) })),
+            !selectedAuthSsh ? h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '目标服务器 IP / 域名 *'), h('input', { className: 'fd-input', required: true, value: host, onChange: e => setHost(e.target.value) })) : null,
+            !selectedAuthSsh ? h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'SSH 端口'), h('input', { className: 'fd-input', type: 'number', value: sshPort, onChange: e => setSshPort(e.target.value) })) : null,
+            !selectedAuthSsh ? h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'SSH 用户名'), h('input', { className: 'fd-input', value: sshUser, onChange: e => setSshUser(e.target.value) })) : null,
+            !selectedAuthSsh ? h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'SSH 密码（或下方选私钥）'), h('input', { className: 'fd-input', type: 'password', value: sshPassword, onChange: e => setSshPassword(e.target.value) })) : null,
+            h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, selectedAuthSsh ? 'Sudo 密码覆盖（可选）' : 'Sudo 密码（可选）'), h('input', { className: 'fd-input', type: 'password', value: sudoPassword, onChange: e => setSudoPassword(e.target.value) })),
             h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '服务名覆盖（留空自动识别）'), h('input', { className: 'fd-input', value: serviceName, onChange: e => setServiceName(e.target.value) }))),
-          h(SshKeyField, { value: sshKey, passphrase: sshKeyPass, onChangeKey: setSshKey, onChangePass: setSshKeyPass }),
+          !selectedAuthSsh ? h(SshKeyField, { value: sshKey, passphrase: sshKeyPass, onChangeKey: setSshKey, onChangePass: setSshKeyPass }) : null,
           h('div', { className: 'fd-row', style: { marginTop: '8px' } },
-            h('label', { className: 'fd-check' }, h('input', { type: 'checkbox', checked: sshInsecure, onChange: e => setSshInsecure(e.target.checked) }), '跳过主机密钥校验'),
+            !selectedAuthSsh ? h('label', { className: 'fd-check' }, h('input', { type: 'checkbox', checked: sshInsecure, onChange: e => setSshInsecure(e.target.checked) }), '跳过主机密钥校验') : null,
             h('label', { className: 'fd-check' }, h('input', { type: 'checkbox', checked: autoBackup, onChange: e => setAutoBackup(e.target.checked) }), '卸载前自动加密备份原配置与账号到本机（推荐）')),
           autoBackup ? h('label', { className: 'fd-field', style: { marginTop: '8px' } },
             h('span', { className: 'fd-label' }, '备份备注名（可选）'),
@@ -2290,7 +2408,7 @@ window.__ModuleLoader__.load({
               h('button', {
                 type: 'button',
                 className: 'fd-btn fd-btn-primary fd-btn-xs',
-                onClick: () => onRestoreAfterUninstall(result.backupId, host.trim(), { sshPort: Number(sshPort) || 22, sshUser: sshUser.trim() || 'root' }),
+                onClick: () => onRestoreAfterUninstall(result.backupId, effectiveHost, { sshPort: effectivePort, sshUser: effectiveUser }),
               }, '恢复部署到原机 / 新服务器'),
               h('a', { className: 'fd-btn fd-btn-xs', href: `${API}/backups/${encodeURIComponent(result.backupId)}/export`, download: true }, h(Icon, { name: 'download', size: 12 }), '下载备份 (.json)'))) : null) : null);
     }

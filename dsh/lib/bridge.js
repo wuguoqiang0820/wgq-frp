@@ -22,6 +22,52 @@ const DEFAULT_TARGET_URL = 'http://127.0.0.1:17500';
 const SYSTEMD_UNIT_NAME = 'frpdeck.service';
 const PLUGIN_CONFIG_FILE = 'dsh-plugin.json';
 
+const AUTH_SSH_INJECT_ROUTES = new Map([
+  ['/api/v1/deploy/test-ssh', 'ssh.test'],
+  ['/api/v1/deploy/server', 'ssh.deploy'],
+  ['/api/v1/deploy/uninstall', 'ssh.uninstall'],
+  ['/api/v1/hub/register', 'ssh.hub-register'],
+]);
+const AUTH_HUB_LOGIN_ROUTE = '/api/v1/hub/login';
+
+function expandHomeKeyPath(rawPath) {
+  const s = String(rawPath || '').trim();
+  if (!s) return '';
+  if (s === '~') return os.homedir();
+  if (s.startsWith('~/') || s.startsWith('~\\')) {
+    return path.join(os.homedir(), s.slice(2));
+  }
+  return s;
+}
+
+function parseAccountEndpoint(rawEndpoint) {
+  const raw = String(rawEndpoint || '').trim();
+  if (!raw) return { hubUrl: '', host: '', hubPort: 0 };
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const u = new URL(raw);
+      return {
+        hubUrl: raw,
+        host: u.hostname,
+        hubPort: u.port ? Number(u.port) : (u.protocol === 'http:' ? 80 : 443),
+      };
+    } catch {
+      return { hubUrl: raw, host: '', hubPort: 0 };
+    }
+  }
+  // host:port or [ipv6]:port or bare host
+  try {
+    const u = new URL(`https://${raw}`);
+    return {
+      hubUrl: '',
+      host: u.hostname,
+      hubPort: u.port ? Number(u.port) : 0,
+    };
+  } catch {
+    return { hubUrl: '', host: raw, hubPort: 0 };
+  }
+}
+
 export function resolveFrpdeckBinary(rootDir = PLUGIN_ROOT, dataDir = resolveFrpdeckHome()) {
   if (process.env.FRPDECK_BIN && fs.existsSync(process.env.FRPDECK_BIN)) {
     return process.env.FRPDECK_BIN;
@@ -180,6 +226,134 @@ export class FrpdeckBridge {
     };
   }
 
+  _resolveWgqAuth() {
+    const ctx = this.ctx;
+    if (!ctx || typeof ctx !== 'object') return null;
+    const svc = typeof ctx.get === 'function' ? ctx.get('wgqAuth') : ctx.wgqAuth;
+    if (!svc || typeof svc !== 'object' || svc.version !== 1 || typeof svc.getStatus !== 'function') {
+      return null;
+    }
+    return svc;
+  }
+
+  _authHubSnapshot() {
+    const auth = this._resolveWgqAuth();
+    if (!auth) {
+      return {
+        available: false,
+        state: 'unavailable',
+        unlocked: false,
+        expiresAt: null,
+        sshHosts: [],
+        accounts: [],
+      };
+    }
+    const st = auth.getStatus();
+    if (!st?.unlocked) {
+      return {
+        available: true,
+        state: st?.state || 'locked',
+        unlocked: false,
+        expiresAt: null,
+        sshHosts: [],
+        accounts: [],
+      };
+    }
+    return {
+      available: true,
+      state: st.state,
+      unlocked: true,
+      expiresAt: st.expiresAt || null,
+      sshHosts: typeof auth.listSshHosts === 'function'
+        ? auth.listSshHosts({ consumer: 'dsh-frpdeck' })
+        : [],
+      accounts: typeof auth.listAccounts === 'function'
+        ? auth.listAccounts({
+            consumer: 'dsh-frpdeck',
+            service: 'frp-hub',
+            requireFields: ['username', 'password'],
+          })
+        : [],
+    };
+  }
+
+  async _injectAuthHubIntoBody(normalizedSubPath, body) {
+    if (!body || typeof body !== 'object') return body;
+
+    const sshPurpose = AUTH_SSH_INJECT_ROUTES.get(normalizedSubPath);
+    if (sshPurpose && body.sshProfileId && !body.local) {
+      const auth = this._resolveWgqAuth();
+      if (!auth || typeof auth.resolveSshHost !== 'function') {
+        throw Object.assign(new Error('未检测到凭据中心插件 (@wgq/dsh-auth)'), {
+          statusCode: 503,
+          code: 'AUTH_UNAVAILABLE',
+        });
+      }
+      const profileId = String(body.sshProfileId).trim();
+      const resolved = await auth.resolveSshHost(profileId, {
+        consumer: 'dsh-frpdeck',
+        purpose: sshPurpose,
+        origin: 'ui',
+      });
+      let effectiveKeyPem = resolved.privateKey ? String(resolved.privateKey) : '';
+      if (!effectiveKeyPem && resolved.keyPath) {
+        const expanded = expandHomeKeyPath(resolved.keyPath);
+        if (!fs.existsSync(expanded)) {
+          throw Object.assign(new Error(`凭据中心引用的私钥文件不存在: ${expanded}`), {
+            statusCode: 400,
+            code: 'AUTH_KEY_FILE_MISSING',
+          });
+        }
+        effectiveKeyPem = fs.readFileSync(expanded, 'utf8');
+      }
+
+      const next = { ...body };
+      delete next.sshProfileId;
+      next.host = String(resolved.host || '').trim();
+      next.sshPort = Number(resolved.port) || 22;
+      next.sshUser = String(resolved.user || 'root').trim() || 'root';
+      if (resolved.password) next.sshPassword = String(resolved.password);
+      if (effectiveKeyPem) next.sshKey = effectiveKeyPem;
+      if (resolved.passphrase) next.sshKeyPass = String(resolved.passphrase);
+      if (resolved.sudoPassword && !next.sudoPassword) next.sudoPassword = String(resolved.sudoPassword);
+      if (resolved.insecureIgnoreHostKey) next.sshInsecure = true;
+      return next;
+    }
+
+    if (normalizedSubPath === AUTH_HUB_LOGIN_ROUTE && body.accountProfileId) {
+      const auth = this._resolveWgqAuth();
+      if (!auth || typeof auth.resolveAccount !== 'function') {
+        throw Object.assign(new Error('未检测到凭据中心插件 (@wgq/dsh-auth)'), {
+          statusCode: 503,
+          code: 'AUTH_UNAVAILABLE',
+        });
+      }
+      const profileId = String(body.accountProfileId).trim();
+      const resolved = await auth.resolveAccount(profileId, {
+        consumer: 'dsh-frpdeck',
+        purpose: 'hub.login',
+        origin: 'ui',
+      });
+
+      const next = { ...body };
+      delete next.accountProfileId;
+      const parsedEp = parseAccountEndpoint(resolved.endpoint);
+      if (!next.nodeId) {
+        if (!next.hubUrl && parsedEp.hubUrl) next.hubUrl = parsedEp.hubUrl;
+        if (!next.host && parsedEp.host) next.host = parsedEp.host;
+        if ((!next.hubPort || Number(next.hubPort) <= 0) && parsedEp.hubPort > 0) {
+          next.hubPort = parsedEp.hubPort;
+        }
+      }
+      if (!next.name && resolved.name) next.name = String(resolved.name);
+      next.username = String(resolved.username || '').trim();
+      next.password = String(resolved.password || '');
+      return next;
+    }
+
+    return body;
+  }
+
   _readJsonBody(req, maxBytes = 64 * 1024) {
     return new Promise((resolve, reject) => {
       const chunks = [];
@@ -331,6 +505,7 @@ export class FrpdeckBridge {
       embedded: health?.embedded || null,
       systemd,
       agentTools: this._agentToolsMeta(),
+      authHub: this._authHubSnapshot(),
       lastError: ready ? '' : `独立后台服务 (${t.origin}) 当前未运行`,
     };
   }
@@ -612,6 +787,41 @@ export class FrpdeckBridge {
     }
     if (token) headers.Authorization = `Bearer ${token}`;
 
+    // Optional decoupled wgqAuth injection for SSH & Hub login JSON POST routes.
+    // Requests without sshProfileId / accountProfileId stay completely unchanged.
+    let rewrittenBodyBuf = null;
+    const canInjectRoute = req.method === 'POST'
+      && (AUTH_SSH_INJECT_ROUTES.has(normalizedSubPath) || normalizedSubPath === AUTH_HUB_LOGIN_ROUTE);
+    if (canInjectRoute) {
+      let parsedBody;
+      try {
+        parsedBody = await this._readJsonBody(req, 512 * 1024);
+      } catch (err) {
+        this._sendJson(res, 400, { ok: false, error: err?.message || '无效的 JSON 请求体' });
+        return;
+      }
+      try {
+        const finalBody = await this._injectAuthHubIntoBody(normalizedSubPath, parsedBody);
+        rewrittenBodyBuf = Buffer.from(JSON.stringify(finalBody), 'utf8');
+      } catch (err) {
+        const code = err && typeof err.statusCode === 'number' ? err.statusCode : 500;
+        this._sendJson(res, code, {
+          ok: false,
+          code: err?.code || 'AUTH_INJECT_ERROR',
+          error: err?.message || String(err),
+        });
+        return;
+      }
+      for (const k of Object.keys(headers)) {
+        const low = k.toLowerCase();
+        if (low === 'content-length' || low === 'transfer-encoding' || low === 'content-type') {
+          delete headers[k];
+        }
+      }
+      headers['Content-Type'] = 'application/json; charset=utf-8';
+      headers['Content-Length'] = String(rewrittenBodyBuf.length);
+    }
+
     const isSSE = normalizedSubPath.endsWith('/stream');
 
     await new Promise(resolve => {
@@ -669,7 +879,9 @@ export class FrpdeckBridge {
         finish();
       });
 
-      if (req.method === 'GET' || req.method === 'HEAD') {
+      if (rewrittenBodyBuf !== null) {
+        upstream.end(rewrittenBodyBuf);
+      } else if (req.method === 'GET' || req.method === 'HEAD') {
         upstream.end();
       } else {
         req.pipe(upstream);
