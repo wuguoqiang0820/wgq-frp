@@ -2652,6 +2652,7 @@ window.__ModuleLoader__.load({
   background: var(--dsw-alias-interactive-bg-hover, var(--dsw-alias-bg-layer-2, rgba(128,128,128,.06)));
 }
 .fd-hero-tools.is-active {
+  border-color: rgba(59,130,246,.45);
   border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #3b82f6) 45%, transparent);
 }
 .fd-hero-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 20px; }
@@ -2740,6 +2741,7 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-label-secondary, #64748b);
 }
 .fd-seg-tab.is-active .fd-pill {
+  background: rgba(59,130,246,.14);
   background: color-mix(in srgb, var(--dsw-alias-brand-primary, #3b82f6) 14%, transparent);
   color: var(--dsw-alias-brand-primary, #2563eb);
 }
@@ -2823,6 +2825,7 @@ window.__ModuleLoader__.load({
 }
 .fd-node-card.is-selected {
   border-color: var(--dsw-alias-brand-primary, #3b82f6);
+  box-shadow: 0 0 0 1px rgba(59,130,246,.35);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--dsw-alias-brand-primary, #3b82f6) 35%, transparent);
 }
 .fd-node-title { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
@@ -2862,7 +2865,9 @@ window.__ModuleLoader__.load({
   gap: 10px;
   padding: 11px 14px;
   border-radius: var(--dsw-radius-md, 10px);
+  border: 1px solid rgba(22,163,74,.32);
   border: 1px solid color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 32%, transparent);
+  background: rgba(22,163,74,.08);
   background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 8%, transparent);
 }
 .fd-banner-icon { color: var(--dsw-alias-state-success-primary, #16a34a); margin-top: 2px; }
@@ -2877,6 +2882,7 @@ window.__ModuleLoader__.load({
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  background: rgba(59,130,246,.14);
   background: color-mix(in srgb, var(--dsw-alias-brand-primary, #3b82f6) 14%, transparent);
   color: var(--dsw-alias-brand-primary, #2563eb);
 }
@@ -2965,6 +2971,7 @@ window.__ModuleLoader__.load({
 .fd-switch-card input { margin-top: 3px; accent-color: var(--dsw-alias-brand-primary, #3b82f6); }
 .fd-switch-card.is-selected {
   border-color: var(--dsw-alias-brand-primary, #3b82f6);
+  background: rgba(59,130,246,.07);
   background: color-mix(in srgb, var(--dsw-alias-brand-primary, #3b82f6) 7%, transparent);
 }
 
@@ -3005,6 +3012,7 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-label-primary-foreground, #fff);
 }
 .fd-btn-danger {
+  border-color: rgba(239,68,68,.45);
   border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #ef4444) 45%, transparent);
   color: var(--dsw-alias-state-error-primary, #ef4444);
   background: transparent;
@@ -3254,8 +3262,8 @@ window.__ModuleLoader__.load({
   max-width: 440px;
   animation: fd-pop .16s ease-out;
 }
-.fd-toast-ok { border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #22c55e) 55%, transparent); }
-.fd-toast-err { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #ef4444) 55%, transparent); }
+.fd-toast-ok { border-color: rgba(34,197,94,.55); border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #22c55e) 55%, transparent); }
+.fd-toast-err { border-color: rgba(239,68,68,.55); border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #ef4444) 55%, transparent); }
 
 /* Frosted Modal */
 .fd-modal-mask {

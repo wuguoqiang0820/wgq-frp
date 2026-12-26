@@ -171,6 +171,7 @@ html, body {
   position: sticky;
   top: 0;
   z-index: 30;
+  background: var(--bg-elev);
   background: color-mix(in srgb, var(--bg-elev) 88%, transparent);
   backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--border);
