@@ -215,6 +215,153 @@ window.__ModuleLoader__.load({
       return 'fd-badge-info';
     }
 
+    function parseAllowPorts(raw) {
+      const str = String(raw || '').trim();
+      if (!str) {
+        return { raw: '', unrestricted: true, items: [], totalPorts: 0 };
+      }
+      const seen = new Set();
+      const items = [];
+      for (const part of str.split(/[,;\s]+/)) {
+        const tok = part.trim();
+        if (!tok || seen.has(tok)) continue;
+        seen.add(tok);
+        const rm = tok.match(/^(\d+)\s*-\s*(\d+)$/);
+        if (rm) {
+          const a = Number(rm[1]);
+          const b = Number(rm[2]);
+          const start = Math.min(a, b);
+          const end = Math.max(a, b);
+          items.push({ raw: `${start}-${end}`, start, end, count: end - start + 1, isRange: start !== end });
+          continue;
+        }
+        const sm = tok.match(/^(\d+)$/);
+        if (sm) {
+          const n = Number(sm[1]);
+          items.push({ raw: String(n), start: n, end: n, count: 1, isRange: false });
+          continue;
+        }
+        items.push({ raw: tok, start: NaN, end: NaN, count: 1, isRange: false });
+      }
+      items.sort((a, b) => {
+        if (Number.isNaN(a.start) && Number.isNaN(b.start)) return a.raw.localeCompare(b.raw);
+        if (Number.isNaN(a.start)) return 1;
+        if (Number.isNaN(b.start)) return -1;
+        return a.start - b.start || a.end - b.end;
+      });
+      const totalPorts = items.reduce((acc, it) => acc + it.count, 0);
+      return { raw: str, unrestricted: items.length === 0, items, totalPorts };
+    }
+
+    function buildPortRows(parsed, usedMap) {
+      const usedEntries = Object.entries(usedMap || {})
+        .map(([p, name]) => ({ port: Number(p), portStr: String(p), name: String(name || '') }))
+        .sort((a, b) => a.port - b.port);
+      const rows = [];
+      const covered = new Set();
+
+      if (parsed.unrestricted) {
+        for (const u of usedEntries) {
+          rows.push({
+            key: `u:${u.portStr}`,
+            kind: 'port',
+            port: u.port,
+            label: `:${u.portStr}`,
+            copyPort: u.portStr,
+            status: 'used',
+            usedBy: u.name,
+            count: 1,
+            searchText: `${u.portStr} ${u.name}`.toLowerCase(),
+          });
+        }
+        return rows;
+      }
+
+      const canExpandAll = parsed.totalPorts <= 256;
+      const seenPorts = new Set();
+
+      for (const item of parsed.items) {
+        if (Number.isNaN(item.start)) {
+          rows.push({
+            key: `raw:${item.raw}`,
+            kind: 'raw',
+            label: item.raw,
+            copyPort: item.raw,
+            status: 'free',
+            usedBy: '',
+            count: 1,
+            searchText: item.raw.toLowerCase(),
+          });
+          continue;
+        }
+        if (!item.isRange || (canExpandAll && item.count <= 32)) {
+          for (let p = item.start; p <= item.end; p += 1) {
+            if (seenPorts.has(p)) continue;
+            seenPorts.add(p);
+            const ps = String(p);
+            const usedBy = (usedMap && usedMap[ps]) || '';
+            if (usedBy) covered.add(ps);
+            rows.push({
+              key: `p:${ps}`,
+              kind: 'port',
+              port: p,
+              label: `:${ps}`,
+              copyPort: ps,
+              status: usedBy ? 'used' : 'free',
+              usedBy,
+              count: 1,
+              searchText: `${ps} ${usedBy}`.toLowerCase(),
+            });
+          }
+        } else {
+          const inRangeUsed = usedEntries.filter(u => u.port >= item.start && u.port <= item.end);
+          for (const u of inRangeUsed) covered.add(u.portStr);
+          rows.push({
+            key: `r:${item.start}-${item.end}`,
+            kind: 'range',
+            start: item.start,
+            end: item.end,
+            label: `${item.start} – ${item.end}`,
+            copyPort: `${item.start}-${item.end}`,
+            status: inRangeUsed.length ? 'used' : 'free',
+            usedEntries: inRangeUsed,
+            usedBy: inRangeUsed.map(u => `${u.portStr}(${u.name})`).join(', '),
+            count: item.count,
+            searchText: `${item.start}-${item.end} ${inRangeUsed.map(u => `${u.portStr} ${u.name}`).join(' ')}`.toLowerCase(),
+          });
+        }
+      }
+
+      for (const u of usedEntries) {
+        if (covered.has(u.portStr)) continue;
+        rows.push({
+          key: `extra:${u.portStr}`,
+          kind: 'port',
+          port: u.port,
+          label: `:${u.portStr}`,
+          copyPort: u.portStr,
+          status: 'used',
+          usedBy: u.name,
+          extra: true,
+          count: 1,
+          searchText: `${u.portStr} ${u.name}`.toLowerCase(),
+        });
+      }
+      return rows;
+    }
+
+    function AllowPortsPreview({ raw, maxChips = 2 }) {
+      const parsed = parseAllowPorts(raw);
+      if (parsed.unrestricted) {
+        return h('span', { className: 'fd-mono fd-xs fd-strong' }, '不限制');
+      }
+      const shown = parsed.items.slice(0, maxChips);
+      const rest = parsed.items.length - shown.length;
+      return h('div', { className: 'fd-port-chips', title: parsed.raw },
+        shown.map(it => h('span', { key: it.raw, className: 'fd-port-chip fd-mono' }, it.raw)),
+        rest > 0 ? h('span', { className: 'fd-port-chip is-more fd-mono' }, `+${rest}`) : null);
+    }
+
     async function copyText(text, notify) {
       try {
         await navigator.clipboard.writeText(text);
@@ -377,6 +524,8 @@ window.__ModuleLoader__.load({
       const [usersLoading, setUsersLoading] = useState(false);
       const [oldPass, setOldPass] = useState('');
       const [newPass, setNewPass] = useState('');
+      const [portQuery, setPortQuery] = useState('');
+      const [portFilter, setPortFilter] = useState('all');
       const [busy, setBusy] = useState('');
       const reqSeqRef = useRef({ ov: 0, cfg: 0, users: 0 });
 
@@ -434,6 +583,8 @@ window.__ModuleLoader__.load({
         setCfgLoaded(false);
         setCfgText('');
         setUsers([]);
+        setPortQuery('');
+        setPortFilter('all');
         loadOverview();
       }, [node.id, loadOverview]);
 
@@ -529,7 +680,22 @@ window.__ModuleLoader__.load({
       const info = ov?.serverInfo || {};
       const proxies = ov?.proxies || [];
       const clients = ov?.clients || [];
-      const usedPorts = Object.keys(ov?.usedPorts || {}).sort((a, b) => Number(a) - Number(b));
+      const usedPortsMap = ov?.usedPorts || {};
+      const usedPorts = Object.keys(usedPortsMap).sort((a, b) => Number(a) - Number(b));
+      const allowPortsRaw = info.allowPortsStr || node.allowPorts || '';
+      const parsedPorts = parseAllowPorts(allowPortsRaw);
+      const portRows = buildPortRows(parsedPorts, usedPortsMap);
+      const usedInAllowed = parsedPorts.unrestricted
+        ? usedPorts.length
+        : portRows.reduce((acc, r) => acc + (r.extra ? 0 : (r.kind === 'range' ? r.usedEntries.length : (r.status === 'used' ? 1 : 0))), 0);
+      const freePortCount = parsedPorts.unrestricted ? null : Math.max(0, parsedPorts.totalPorts - usedInAllowed);
+      const normalizedPortQuery = portQuery.trim().toLowerCase();
+      const filteredPortRows = portRows.filter(row => {
+        if (portFilter === 'used' && row.status !== 'used') return false;
+        if (portFilter === 'free' && row.status !== 'free') return false;
+        if (normalizedPortQuery && !row.searchText.includes(normalizedPortQuery)) return false;
+        return true;
+      });
 
       return h('div', { className: 'fd-card fd-detail-panel' },
         h('div', { className: 'fd-detail-banner' },
@@ -578,13 +744,28 @@ window.__ModuleLoader__.load({
             ['在线隧道', proxies.length],
             ['入站流量', ov?.online ? formatBytes(info.totalTrafficIn) : '-'],
             ['出站流量', ov?.online ? formatBytes(info.totalTrafficOut) : '-'],
-            ['允许端口段', info.allowPortsStr || node.allowPorts || '不限制'],
           ].map(([k, v]) => h('div', { key: k, className: 'fd-stat' },
             h('div', { className: 'fd-muted fd-xs' }, k),
-            h('div', { className: 'fd-stat-val fd-mono' }, String(v))))),
+            h('div', { className: 'fd-stat-val fd-mono' }, String(v)))),
+          h('button', {
+            type: 'button',
+            className: `fd-stat fd-stat-btn${tab === 'ports' ? ' is-active' : ''}`,
+            title: allowPortsRaw || '不限制',
+            onClick: () => setTab('ports'),
+          },
+          h('div', { className: 'fd-row fd-between', style: { gap: '4px' } },
+            h('span', { className: 'fd-muted fd-xs' }, '允许端口'),
+            h('span', { className: 'fd-stat-link' }, '列表 ›')),
+          h('div', { className: 'fd-stat-val fd-mono' },
+            parsedPorts.unrestricted ? '不限制' : `${parsedPorts.totalPorts.toLocaleString()} 个`),
+          h('div', { className: 'fd-stat-sub' },
+            parsedPorts.unrestricted
+              ? `已占用 ${usedPorts.length} 个`
+              : `已用 ${usedInAllowed} · 空闲 ${freePortCount.toLocaleString()}`))),
 
         h('div', { className: 'fd-subtabs' },
           h('button', { type: 'button', className: `fd-subtab${tab === 'proxies' ? ' is-active' : ''}`, onClick: () => setTab('proxies') }, `在线隧道 (${proxies.length})`),
+          h('button', { type: 'button', className: `fd-subtab${tab === 'ports' ? ' is-active' : ''}`, onClick: () => setTab('ports') }, parsedPorts.unrestricted ? `端口列表 (${usedPorts.length})` : `允许端口 (${parsedPorts.totalPorts})`),
           h('button', { type: 'button', className: `fd-subtab${tab === 'clients' ? ' is-active' : ''}`, onClick: () => setTab('clients') }, `已连客户端 (${clients.length})`),
           isAdmin ? h('button', { type: 'button', className: `fd-subtab${tab === 'ops' ? ' is-active' : ''}`, onClick: () => setTab('ops') }, '运维与日志') : null,
           isAdmin ? h('button', { type: 'button', className: `fd-subtab${tab === 'config' ? ' is-active' : ''}`, onClick: () => setTab('config') }, 'frps.toml') : null,
@@ -593,7 +774,12 @@ window.__ModuleLoader__.load({
 
         tab === 'proxies' ? h('div', null,
           h('div', { className: 'fd-row fd-between', style: { marginBottom: '8px' } },
-            h('span', { className: 'fd-muted fd-xs' }, usedPorts.length ? `已占用远程端口：${usedPorts.join(', ')}` : '暂无已占用远程端口'),
+            h('div', { className: 'fd-row', style: { gap: '8px' } },
+              h('span', { className: 'fd-muted fd-xs' },
+                usedPorts.length
+                  ? `已占用 ${usedPorts.length} 个远程端口${usedPorts.length <= 6 ? `（${usedPorts.join(', ')}）` : ''}`
+                  : '暂无已占用远程端口'),
+              h('button', { type: 'button', className: 'fd-link-btn', onClick: () => setTab('ports') }, '查看全部端口 ›')),
             isAdmin ? h('button', {
               type: 'button',
               className: 'fd-btn fd-btn-xs',
@@ -619,6 +805,69 @@ window.__ModuleLoader__.load({
                   h('td', { className: 'fd-mono' }, String(p.curConns || 0)),
                   h('td', { className: 'fd-mono fd-muted' }, `${formatBytes(p.todayTrafficIn)} / ${formatBytes(p.todayTrafficOut)}`));
               }) : h('tr', null, h('td', { colSpan: 6, className: 'fd-muted fd-center' }, '当前暂无在线隧道')))))) : null,
+
+        tab === 'ports' ? h('div', { className: 'fd-stack', style: { gap: '10px' } },
+          parsedPorts.unrestricted
+            ? h('div', { className: 'fd-alert fd-alert-ok', style: { marginBottom: 0 } },
+              `当前服务端未限制 allowPorts（所有未被系统占用的端口均可用于映射）；当前已占用 ${usedPorts.length} 个端口。`)
+            : null,
+          h('div', { className: 'fd-port-toolbar' },
+            h('div', { className: 'fd-actions' },
+              [
+                ['all', `全部 (${portRows.length})`],
+                ['used', `已占用 (${portRows.filter(r => r.status === 'used').length})`],
+                ['free', `空闲 (${portRows.filter(r => r.status === 'free').length})`],
+              ].map(([id, label]) => h('button', {
+                key: id,
+                type: 'button',
+                className: `fd-filter-pill${portFilter === id ? ' is-active' : ''}`,
+                onClick: () => setPortFilter(id),
+              }, label))),
+            h('div', { className: 'fd-port-search-wrap' },
+              h('input', {
+                className: 'fd-input fd-port-search',
+                type: 'search',
+                placeholder: '搜索端口或隧道名…',
+                value: portQuery,
+                onChange: e => setPortQuery(e.target.value),
+              }),
+              allowPortsRaw ? h('button', {
+                type: 'button',
+                className: 'fd-btn fd-btn-xs',
+                onClick: () => copyText(allowPortsRaw, notify),
+              }, h(Icon, { name: 'copy', size: 12 }), '复制全部') : null)),
+          h('div', { className: 'fd-table-wrap fd-port-table-wrap' },
+            h('table', { className: 'fd-table' },
+              h('thead', null, h('tr', null, ['端口 / 端口段', '状态', '占用隧道', '操作'].map(c => h('th', { key: c }, c)))),
+              h('tbody', null, filteredPortRows.length ? filteredPortRows.map(row => h('tr', { key: row.key },
+                h('td', { className: 'fd-mono fd-strong' },
+                  row.label,
+                  row.kind === 'range' ? h('span', { className: 'fd-muted fd-xs', style: { marginLeft: '6px', fontWeight: 400 } }, `(${row.count.toLocaleString()} 个)`) : null,
+                  row.extra ? h('span', { className: 'fd-badge fd-badge-warn', style: { marginLeft: '6px' } }, '范围外') : null),
+                h('td', null,
+                  row.kind === 'range'
+                    ? h('span', { className: `fd-badge ${row.usedEntries.length ? 'fd-badge-info' : 'fd-badge-subtle'}` },
+                      row.usedEntries.length ? `已用 ${row.usedEntries.length} / ${row.count.toLocaleString()}` : '全部空闲')
+                    : h('span', { className: `fd-badge ${row.status === 'used' ? 'fd-badge-ok' : 'fd-badge-subtle'}` },
+                      h('span', { className: `fd-dot-sm ${row.status === 'used' ? 'is-ok' : 'is-subtle'}` }),
+                      row.status === 'used' ? '已占用' : '空闲')),
+                h('td', { className: 'fd-mono fd-xs' },
+                  row.kind === 'range'
+                    ? (row.usedEntries.length
+                      ? h('div', { className: 'fd-port-chips' },
+                        row.usedEntries.slice(0, 6).map(u => h('span', { key: u.portStr, className: 'fd-port-chip fd-mono' }, `:${u.portStr} ${u.name}`)),
+                        row.usedEntries.length > 6 ? h('span', { className: 'fd-port-chip is-more' }, `+${row.usedEntries.length - 6}`) : null)
+                      : h('span', { className: 'fd-muted' }, '-'))
+                    : (row.usedBy || h('span', { className: 'fd-muted' }, '-'))),
+                h('td', null, h('div', { className: 'fd-actions' },
+                  row.kind === 'port'
+                    ? [
+                      h('button', { key: 'addr', type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', onClick: () => copyText(`${node.host}:${row.copyPort}`, notify) }, '复制地址'),
+                      h('button', { key: 'port', type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', onClick: () => copyText(row.copyPort, notify) }, '复制端口'),
+                    ]
+                    : h('button', { type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', onClick: () => copyText(row.copyPort, notify) }, '复制范围')))))
+                : h('tr', null, h('td', { colSpan: 4, className: 'fd-muted fd-center' },
+                  normalizedPortQuery || portFilter !== 'all' ? '没有匹配的端口记录' : '暂无端口记录')))))) : null,
 
         tab === 'clients' ? h('div', { className: 'fd-table-wrap' },
           h('table', { className: 'fd-table' },
@@ -1620,9 +1869,12 @@ window.__ModuleLoader__.load({
                   h('div', null,
                     h('span', { className: 'fd-muted fd-xs' }, n.hubEnabled ? 'Hub 管理口' : 'Dashboard'),
                     h('div', { className: 'fd-mono fd-xs fd-strong' }, `:${n.hubEnabled ? (n.hubPort || 7500) : n.dashboardPort}`)),
-                  h('div', null,
-                    h('span', { className: 'fd-muted fd-xs' }, '允许端口段'),
-                    h('div', { className: 'fd-mono fd-xs fd-strong' }, n.allowPorts || '不限制'))),
+                  h('div', { style: { minWidth: 0 } },
+                    h('span', { className: 'fd-muted fd-xs' }, (() => {
+                      const p = parseAllowPorts(n.allowPorts);
+                      return p.unrestricted ? '允许端口' : `允许端口 (${p.totalPorts})`;
+                    })()),
+                    h(AllowPortsPreview, { raw: n.allowPorts, maxChips: 2 }))),
                 h('div', { className: 'fd-node-foot', onClick: e => e.stopPropagation() },
                   h('div', { className: 'fd-actions' },
                     n.hubEnabled && !n.hubLoggedIn
@@ -2745,8 +2997,98 @@ window.__ModuleLoader__.load({
   border-radius: var(--dsw-radius-sm, 9px);
   padding: 9px 11px;
   background: var(--dsw-alias-bg-base, transparent);
+  text-align: left;
+  min-width: 0;
 }
+.fd-stat-btn {
+  appearance: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  transition: border-color .14s ease, background .14s ease;
+}
+.fd-stat-btn:hover, .fd-stat-btn.is-active {
+  border-color: var(--dsw-alias-brand-primary, #3b82f6);
+  background: var(--dsw-alias-interactive-bg-hover, rgba(59,130,246,.05));
+}
+.fd-stat-link { font-size: 11px; font-weight: 550; color: var(--dsw-alias-brand-primary, #2563eb); }
 .fd-stat-val { font-size: 15px; font-weight: 650; margin-top: 3px; }
+.fd-stat-sub { font-size: 11px; color: var(--dsw-alias-label-secondary, #64748b); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Port Chips & Port List Controls */
+.fd-port-chips { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-top: 2px; }
+.fd-port-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 550;
+  background: var(--dsw-alias-bg-layer-1, rgba(128,128,128,.12));
+  border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.2));
+  color: var(--dsw-alias-label-primary, inherit);
+  white-space: nowrap;
+}
+.fd-port-chip.is-more {
+  background: rgba(37,99,235,.12);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #2563eb) 12%, transparent);
+  border-color: transparent;
+  color: var(--dsw-alias-brand-primary, #2563eb);
+}
+.fd-link-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--dsw-alias-brand-primary, #2563eb);
+  cursor: pointer;
+}
+.fd-link-btn:hover { text-decoration: underline; }
+.fd-port-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fd-port-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 180px;
+  max-width: 340px;
+  justify-content: flex-end;
+}
+.fd-port-search { padding: 5px 9px; font-size: 12px; }
+.fd-filter-pill {
+  appearance: none;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.22));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #64748b);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 10px;
+  cursor: pointer;
+  transition: background .14s ease, border-color .14s ease, color .14s ease;
+}
+.fd-filter-pill:hover { color: var(--dsw-alias-label-primary, inherit); background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.08)); }
+.fd-filter-pill.is-active {
+  border-color: var(--dsw-alias-brand-primary, #3b82f6);
+  background: rgba(37,99,235,.12);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #2563eb) 12%, transparent);
+  color: var(--dsw-alias-brand-primary, #2563eb);
+  font-weight: 600;
+}
+.fd-port-table-wrap { max-height: 360px; overflow-y: auto; }
+.fd-port-table-wrap thead th { position: sticky; top: 0; z-index: 1; background: var(--dsw-alias-bg-layer-1, #fff); backdrop-filter: blur(6px); }
 
 /* Tables */
 .fd-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.18)); border-radius: var(--dsw-radius-md, 10px); }
@@ -2919,6 +3261,9 @@ window.__ModuleLoader__.load({
   .fd-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
   .fd-stat { padding: 8px 10px; }
   .fd-stat-val { font-size: 14px; overflow-wrap: anywhere; }
+  .fd-port-toolbar { flex-direction: column; align-items: stretch; }
+  .fd-port-search-wrap { max-width: none; width: 100%; }
+  .fd-port-table-wrap { max-height: 300px; }
   .fd-node-foot { flex-wrap: wrap; gap: 6px; }
   .fd-kv-row { flex-wrap: wrap; gap: 4px; }
   .fd-btn { min-height: 36px; padding: 7px 12px; }

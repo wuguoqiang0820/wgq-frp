@@ -7,6 +7,9 @@
     backups: [],
     embedded: null,
     selectedNodeId: null,
+    selectedOverview: null,
+    portFilter: 'all',
+    portQuery: '',
     configLoadedNodeId: null,
     lastDeployResult: null,
     authInitialized: false,
@@ -14,6 +17,162 @@
 
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  // ---------- Theme Toggle (light / dark, persisted) ----------
+  function initTheme() {
+    const saved = localStorage.getItem('frpdeck_theme');
+    if (saved === 'light' || saved === 'dark') {
+      document.documentElement.dataset.theme = saved;
+    }
+    const updateLabel = () => {
+      const btn = $('#btn-theme-toggle');
+      if (!btn) return;
+      const cur = document.documentElement.dataset.theme;
+      const dark = cur ? cur === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+      btn.textContent = dark ? '浅色' : '深色';
+    };
+    updateLabel();
+    $('#btn-theme-toggle')?.addEventListener('click', () => {
+      const cur = document.documentElement.dataset.theme;
+      const dark = cur ? cur === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+      const next = dark ? 'light' : 'dark';
+      document.documentElement.dataset.theme = next;
+      localStorage.setItem('frpdeck_theme', next);
+      updateLabel();
+    });
+  }
+  initTheme();
+
+  function renderHeroSummary() {
+    const nodesVal = $('#hero-nodes-val');
+    const nodesSub = $('#hero-nodes-sub');
+    const clientsVal = $('#hero-clients-val');
+    const clientsSub = $('#hero-clients-sub');
+    const backupsVal = $('#hero-backups-val');
+    const svcSub = $('#hero-service-sub');
+
+    const loggedInNodes = state.nodes.filter((n) => !n.hubEnabled || n.hubLoggedIn).length;
+    const runningClients = state.clients.filter((c) => c.builtin && c.builtin.running).length;
+    const totalProxies = state.clients.reduce((acc, c) => acc + ((c.proxies || []).length), 0);
+
+    if (nodesVal) nodesVal.textContent = String(state.nodes.length);
+    if (nodesSub) nodesSub.textContent = `${loggedInNodes} 个已接入`;
+    if (clientsVal) clientsVal.textContent = `${runningClients} / ${state.clients.length}`;
+    if (clientsSub) clientsSub.textContent = `共 ${totalProxies} 条穿透规则`;
+    if (backupsVal) backupsVal.textContent = String(state.backups.length);
+    if (svcSub) {
+      const host = window.location.host || '127.0.0.1:17500';
+      svcSub.textContent = state.embedded && state.embedded.frpVersion
+        ? `${host} · 内置 v${state.embedded.frpVersion}`
+        : host;
+    }
+  }
+
+  function parseAllowPorts(raw) {
+    const str = String(raw || '').trim();
+    if (!str) return { raw: '', unrestricted: true, items: [], totalPorts: 0 };
+    const seen = new Set();
+    const items = [];
+    for (const part of str.split(/[,;\s]+/)) {
+      const tok = part.trim();
+      if (!tok || seen.has(tok)) continue;
+      seen.add(tok);
+      const rm = tok.match(/^(\d+)\s*-\s*(\d+)$/);
+      if (rm) {
+        const a = Number(rm[1]);
+        const b = Number(rm[2]);
+        const start = Math.min(a, b);
+        const end = Math.max(a, b);
+        items.push({ raw: `${start}-${end}`, start, end, count: end - start + 1, isRange: start !== end });
+        continue;
+      }
+      const sm = tok.match(/^(\d+)$/);
+      if (sm) {
+        const n = Number(sm[1]);
+        items.push({ raw: String(n), start: n, end: n, count: 1, isRange: false });
+        continue;
+      }
+      items.push({ raw: tok, start: NaN, end: NaN, count: 1, isRange: false });
+    }
+    items.sort((a, b) => {
+      if (Number.isNaN(a.start) && Number.isNaN(b.start)) return a.raw.localeCompare(b.raw);
+      if (Number.isNaN(a.start)) return 1;
+      if (Number.isNaN(b.start)) return -1;
+      return a.start - b.start || a.end - b.end;
+    });
+    const totalPorts = items.reduce((acc, it) => acc + it.count, 0);
+    return { raw: str, unrestricted: items.length === 0, items, totalPorts };
+  }
+
+  function buildPortRows(parsed, usedMap) {
+    const usedEntries = Object.entries(usedMap || {})
+      .map(([p, name]) => ({ port: Number(p), portStr: String(p), name: String(name || '') }))
+      .sort((a, b) => a.port - b.port);
+    const rows = [];
+    const covered = new Set();
+
+    if (parsed.unrestricted) {
+      for (const u of usedEntries) {
+        rows.push({
+          kind: 'port', port: u.port, label: `:${u.portStr}`, copyPort: u.portStr,
+          status: 'used', usedBy: u.name, count: 1, searchText: `${u.portStr} ${u.name}`.toLowerCase(),
+        });
+      }
+      return rows;
+    }
+
+    const canExpandAll = parsed.totalPorts <= 256;
+    const seenPorts = new Set();
+
+    for (const item of parsed.items) {
+      if (Number.isNaN(item.start)) {
+        rows.push({
+          kind: 'raw', label: item.raw, copyPort: item.raw,
+          status: 'free', usedBy: '', count: 1, searchText: item.raw.toLowerCase(),
+        });
+        continue;
+      }
+      if (!item.isRange || (canExpandAll && item.count <= 32)) {
+        for (let p = item.start; p <= item.end; p += 1) {
+          if (seenPorts.has(p)) continue;
+          seenPorts.add(p);
+          const ps = String(p);
+          const usedBy = (usedMap && usedMap[ps]) || '';
+          if (usedBy) covered.add(ps);
+          rows.push({
+            kind: 'port', port: p, label: `:${ps}`, copyPort: ps,
+            status: usedBy ? 'used' : 'free', usedBy, count: 1, searchText: `${ps} ${usedBy}`.toLowerCase(),
+          });
+        }
+      } else {
+        const inRangeUsed = usedEntries.filter((u) => u.port >= item.start && u.port <= item.end);
+        for (const u of inRangeUsed) covered.add(u.portStr);
+        rows.push({
+          kind: 'range', start: item.start, end: item.end,
+          label: `${item.start} – ${item.end}`, copyPort: `${item.start}-${item.end}`,
+          status: inRangeUsed.length ? 'used' : 'free', usedEntries: inRangeUsed,
+          count: item.count, searchText: `${item.start}-${item.end} ${inRangeUsed.map((u) => `${u.portStr} ${u.name}`).join(' ')}`.toLowerCase(),
+        });
+      }
+    }
+
+    for (const u of usedEntries) {
+      if (covered.has(u.portStr)) continue;
+      rows.push({
+        kind: 'port', port: u.port, label: `:${u.portStr}`, copyPort: u.portStr,
+        status: 'used', usedBy: u.name, extra: true, count: 1, searchText: `${u.portStr} ${u.name}`.toLowerCase(),
+      });
+    }
+    return rows;
+  }
+
+  function renderAllowPortsChipsHTML(raw, maxChips = 2) {
+    const parsed = parseAllowPorts(raw);
+    if (parsed.unrestricted) return `<span class="kv-value">不限制</span>`;
+    const shown = parsed.items.slice(0, maxChips);
+    const rest = parsed.items.length - shown.length;
+    return `<div class="port-chips" title="${esc(parsed.raw)}">${shown.map((it) => `<span class="port-chip">${esc(it.raw)}</span>`).join('')}${rest > 0 ? `<span class="port-chip is-more">+${rest}</span>` : ''}</div>`;
+  }
 
   function esc(str) {
     return String(str ?? '')
@@ -102,7 +261,15 @@
     $('#auth-gate').classList.add('hidden');
     $('#app-shell').classList.remove('hidden');
     await Promise.all([loadHealth(), loadNodes(), loadClients(), loadSettings(), loadBackups()]);
+    renderHeroSummary();
   }
+
+  $('#btn-global-refresh')?.addEventListener('click', async () => {
+    await Promise.all([loadHealth(), loadNodes(), loadClients(), loadBackups()]);
+    if (state.selectedNodeId) await openNodeDetail(state.selectedNodeId);
+    renderHeroSummary();
+    toast('已刷新状态', 'ok');
+  });
 
   async function loadHealth() {
     try {
@@ -113,6 +280,7 @@
         inp.placeholder = `内置 v${state.embedded.frpVersion}（${state.embedded.frps.join(', ')}，无需临时下载）`;
       }
       applyDeployTarget();
+      renderHeroSummary();
     } catch {}
   }
 
@@ -279,6 +447,7 @@
       state.nodes = await api('/api/v1/nodes');
       $('#nav-node-count').textContent = state.nodes.length;
       renderNodes();
+      renderHeroSummary();
     } catch (err) {
       toast(err.message, 'err');
     }
@@ -334,31 +503,34 @@
     $('#nodes-empty').classList.toggle('hidden', state.nodes.length > 0);
     grid.innerHTML = state.nodes.map((n) => {
       const mgmtLine = n.hubEnabled
-        ? `<div class="kv-item"><span class="kv-label">Hub 地址</span><span class="kv-value">:${n.hubPort || 7500} (${esc(n.hubLoggedIn ? n.hubUsername : '未登录')})</span></div>`
+        ? `<div class="kv-item"><span class="kv-label">Hub 管理口</span><span class="kv-value">:${n.hubPort || 7500} (${esc(n.hubLoggedIn ? n.hubUsername : '未登录')})</span></div>`
         : `<div class="kv-item"><span class="kv-label">Dashboard</span><span class="kv-value">:${n.dashboardPort} (${esc(n.dashboardUser)})</span></div>`;
-      const actionBtns = n.hubEnabled && !n.hubLoggedIn
-        ? `<button class="btn btn-primary btn-sm" data-hub-reg-node="${esc(n.id)}">SSH 注册账号</button>
+      const parsedPorts = parseAllowPorts(n.allowPorts);
+      const portLabel = parsedPorts.unrestricted ? '允许端口' : `允许端口 (${parsedPorts.totalPorts})`;
+      const dotCls = n.hubEnabled ? (!n.hubLoggedIn ? 'is-warn' : (n.hubRole === 'admin' ? 'is-ok' : 'is-info')) : 'is-info';
+      const primaryBtns = n.hubEnabled && !n.hubLoggedIn
+        ? `<button class="btn btn-primary btn-sm" data-hub-reg-node="${esc(n.id)}">SSH 注册</button>
            <button class="btn btn-secondary btn-sm" data-hub-login-node="${esc(n.id)}">账密登录</button>
-           <button class="btn btn-ghost btn-sm" data-ssh-uninst-node="${esc(n.id)}">SSH 卸载</button>
-           <button class="btn btn-ghost btn-sm" data-del-node="${esc(n.id)}">移除记录</button>`
-        : `<button class="btn btn-primary btn-sm" data-open-node="${esc(n.id)}">进入管理</button>
-           <button class="btn btn-ghost btn-sm" data-del-node="${esc(n.id)}">移除记录</button>`;
+           <button class="btn btn-ghost btn-sm" data-ssh-uninst-node="${esc(n.id)}">SSH 卸载</button>`
+        : `<button class="btn btn-primary btn-sm" data-open-node="${esc(n.id)}">${state.selectedNodeId === n.id ? '已展开' : '进入管理'}</button>
+           ${!n.local ? `<button class="btn btn-ghost btn-sm" data-ssh-uninst-node="${esc(n.id)}">SSH 卸载</button>` : ''}`;
       return `
       <div class="card node-card ${state.selectedNodeId === n.id ? 'selected' : ''}" data-node-id="${esc(n.id)}">
         <div class="card-head">
-          <div>
-            <strong>${esc(n.name)}</strong>
-            <div class="muted mono" style="font-size:12px">${esc(n.host)}:${n.bindPort}</div>
+          <div style="min-width:0">
+            <div class="row-gap" style="gap:6px"><span class="dot-sm ${dotCls}"></span><strong class="node-title">${esc(n.name)}</strong></div>
+            <div class="muted mono" style="font-size:12px;margin-top:2px">${esc(n.host)}:${n.bindPort}</div>
           </div>
           <span class="badge ${nodeBadgeClass(n)}">${esc(nodeVia(n))}</span>
         </div>
         <div class="kv-grid">
           ${mgmtLine}
-          <div class="kv-item"><span class="kv-label">版本</span><span class="kv-value">${esc(n.frpVersion || '-')}</span></div>
-          <div class="kv-item"><span class="kv-label">服务名</span><span class="kv-value">${esc(n.serviceName || 'frps')}</span></div>
-          <div class="kv-item"><span class="kv-label">端口段</span><span class="kv-value">${esc(n.allowPorts || '不限制')}</span></div>
+          <div class="kv-item"><span class="kv-label">${portLabel}</span>${renderAllowPortsChipsHTML(n.allowPorts, 2)}</div>
         </div>
-        <div class="actions">${actionBtns}</div>
+        <div class="node-foot">
+          <div class="actions">${primaryBtns}</div>
+          <button class="btn btn-ghost btn-sm" data-del-node="${esc(n.id)}">移除</button>
+        </div>
       </div>`;
     }).join('');
 
@@ -406,9 +578,91 @@
     );
   }
 
+  function renderNodePortsTab() {
+    const ov = state.selectedOverview;
+    if (!ov) return;
+    const n = ov.node || {};
+    const info = ov.serverInfo || {};
+    const usedPortsMap = ov.usedPorts || {};
+    const usedPorts = Object.keys(usedPortsMap).sort((a, b) => Number(a) - Number(b));
+    const allowPortsRaw = info.allowPortsStr || n.allowPorts || '';
+    const parsed = parseAllowPorts(allowPortsRaw);
+    const rows = buildPortRows(parsed, usedPortsMap);
+
+    const unr = $('#nd-ports-unrestricted');
+    if (unr) {
+      unr.classList.toggle('hidden', !parsed.unrestricted);
+      if (parsed.unrestricted) {
+        unr.textContent = `当前服务端未限制 allowPorts（所有未被系统占用的端口均可用于映射）；当前已占用 ${usedPorts.length} 个端口。`;
+      }
+    }
+    const copyAllBtn = $('#nd-copy-all-ports');
+    if (copyAllBtn) {
+      copyAllBtn.classList.toggle('hidden', !allowPortsRaw);
+      copyAllBtn.onclick = () => copyText(allowPortsRaw);
+    }
+
+    const usedCount = rows.filter((r) => r.status === 'used').length;
+    const freeCount = rows.filter((r) => r.status === 'free').length;
+    $$('#nd-port-filters [data-port-filter]').forEach((btn) => {
+      const f = btn.dataset.portFilter;
+      btn.classList.toggle('is-active', state.portFilter === f);
+      if (f === 'all') btn.textContent = `全部 (${rows.length})`;
+      if (f === 'used') btn.textContent = `已占用 (${usedCount})`;
+      if (f === 'free') btn.textContent = `空闲 (${freeCount})`;
+    });
+
+    const q = state.portQuery.trim().toLowerCase();
+    const filtered = rows.filter((r) => {
+      if (state.portFilter === 'used' && r.status !== 'used') return false;
+      if (state.portFilter === 'free' && r.status !== 'free') return false;
+      if (q && !r.searchText.includes(q)) return false;
+      return true;
+    });
+
+    const tb = $('#nd-ports-tbody');
+    if (!tb) return;
+    tb.innerHTML = filtered.length ? filtered.map((r) => {
+      const labelHtml = r.kind === 'range'
+        ? `${esc(r.label)} <span class="muted" style="font-weight:400;margin-left:4px">(${r.count.toLocaleString()} 个)</span>`
+        : `${esc(r.label)}${r.extra ? ' <span class="badge badge-warn" style="margin-left:4px">范围外</span>' : ''}`;
+      const statusHtml = r.kind === 'range'
+        ? `<span class="badge ${r.usedEntries.length ? 'badge-info' : 'badge-subtle'}">${r.usedEntries.length ? `已用 ${r.usedEntries.length} / ${r.count.toLocaleString()}` : '全部空闲'}</span>`
+        : `<span class="badge ${r.status === 'used' ? 'badge-ok' : 'badge-subtle'}"><span class="dot-sm ${r.status === 'used' ? 'is-ok' : 'is-subtle'}"></span>${r.status === 'used' ? '已占用' : '空闲'}</span>`;
+      const usedHtml = r.kind === 'range'
+        ? (r.usedEntries.length
+          ? `<div class="port-chips">${r.usedEntries.slice(0, 6).map((u) => `<span class="port-chip">:${esc(u.portStr)} ${esc(u.name)}</span>`).join('')}${r.usedEntries.length > 6 ? `<span class="port-chip is-more">+${r.usedEntries.length - 6}</span>` : ''}</div>`
+          : `<span class="muted">-</span>`)
+        : (r.usedBy ? esc(r.usedBy) : `<span class="muted">-</span>`);
+      const actHtml = r.kind === 'port'
+        ? `<div class="actions">
+            <button type="button" class="btn btn-ghost btn-xs" data-copy-val="${esc(`${n.host}:${r.copyPort}`)}">复制地址</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-copy-val="${esc(r.copyPort)}">复制端口</button>
+          </div>`
+        : `<button type="button" class="btn btn-ghost btn-xs" data-copy-val="${esc(r.copyPort)}">复制范围</button>`;
+      return `<tr><td class="mono" style="font-weight:600">${labelHtml}</td><td>${statusHtml}</td><td class="mono">${usedHtml}</td><td>${actHtml}</td></tr>`;
+    }).join('') : `<tr><td colspan="4" class="muted" style="text-align:center;padding:18px">${q || state.portFilter !== 'all' ? '没有匹配的端口记录' : '暂无端口记录'}</td></tr>`;
+
+    $$('[data-copy-val]', tb).forEach((b) => b.addEventListener('click', () => copyText(b.dataset.copyVal)));
+  }
+
+  $$('#nd-port-filters [data-port-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.portFilter = btn.dataset.portFilter;
+      renderNodePortsTab();
+    });
+  });
+  $('#nd-port-search')?.addEventListener('input', (e) => {
+    state.portQuery = e.target.value;
+    renderNodePortsTab();
+  });
+  $('#nd-jump-ports')?.addEventListener('click', () => switchNodeTab('ports'));
+
   function switchNodeTab(target) {
     $$('[data-nd-tab]').forEach((t) => t.classList.toggle('active', t.dataset.ndTab === target));
     $$('#node-detail .tab-pane').forEach((p) => p.classList.toggle('hidden', p.id !== `nd-tab-${target}`));
+    $('#nd-stat-ports-btn')?.classList.toggle('is-active', target === 'ports');
+    if (target === 'ports') renderNodePortsTab();
     if (target === 'config' && state.selectedNodeId) loadNodeConfig();
     if (target === 'hub-admin' && state.selectedNodeId) loadHubAdminTab();
     if (target === 'hub-account' && state.selectedNodeId) renderHubAccountTab();
@@ -438,6 +692,9 @@
     state.selectedNodeId = id;
     if (isSwitch) {
       state.configLoadedNodeId = null;
+      state.portFilter = 'all';
+      state.portQuery = '';
+      if ($('#nd-port-search')) $('#nd-port-search').value = '';
       $('#nd-cfg-editor').value = '';
       $('#nd-save-cfg').disabled = true;
       $('#nd-ops-output').textContent = '点击上方按钮查看 frps 状态或日志...';
@@ -492,17 +749,42 @@
       // A list, never null: the empty state of a node nothing is registered with.
       const proxies = ov.proxies || [];
       const clients = ov.clients || [];
-      $('#nd-stats').innerHTML = [
-        ['客户端连接数', info.clientCounts ?? '-'],
-        ['当前连接', info.curConns ?? '-'],
-        ['隧道总数', proxies.length],
-        ['累计入站流量', ov.online ? formatBytes(info.totalTrafficIn) : '-'],
-        ['累计出站流量', ov.online ? formatBytes(info.totalTrafficOut) : '-'],
-        ['允许端口段', info.allowPortsStr || n.allowPorts || '不限制'],
-      ].map(([k, v]) => `<div class="stat-box"><div class="stat-label">${k}</div><div class="stat-val">${esc(v)}</div></div>`).join('');
+      state.selectedOverview = ov;
 
-      const usedPorts = Object.keys(ov.usedPorts || {}).sort((a, b) => Number(a) - Number(b));
-      $('#nd-ports-summary').textContent = usedPorts.length ? `已占用远程端口：${usedPorts.join(', ')}` : '暂无已占用的远程端口';
+      const usedPortsMap = ov.usedPorts || {};
+      const usedPorts = Object.keys(usedPortsMap).sort((a, b) => Number(a) - Number(b));
+      const allowPortsRaw = info.allowPortsStr || n.allowPorts || '';
+      const parsedPorts = parseAllowPorts(allowPortsRaw);
+      const portRows = buildPortRows(parsedPorts, usedPortsMap);
+      const usedInAllowed = parsedPorts.unrestricted
+        ? usedPorts.length
+        : portRows.reduce((acc, r) => acc + (r.extra ? 0 : (r.kind === 'range' ? r.usedEntries.length : (r.status === 'used' ? 1 : 0))), 0);
+      const freePortCount = parsedPorts.unrestricted ? null : Math.max(0, parsedPorts.totalPorts - usedInAllowed);
+
+      const portsTabBtn = $('#nd-tab-btn-ports');
+      if (portsTabBtn) {
+        portsTabBtn.textContent = parsedPorts.unrestricted ? `端口列表 (${usedPorts.length})` : `允许端口 (${parsedPorts.totalPorts})`;
+      }
+
+      const activePortTab = $('[data-nd-tab="ports"]')?.classList.contains('active');
+      $('#nd-stats').innerHTML = [
+        ['客户端连接', info.clientCounts ?? '-'],
+        ['活跃连接', info.curConns ?? '-'],
+        ['在线隧道', proxies.length],
+        ['入站流量', ov.online ? formatBytes(info.totalTrafficIn) : '-'],
+        ['出站流量', ov.online ? formatBytes(info.totalTrafficOut) : '-'],
+      ].map(([k, v]) => `<div class="stat-box"><div class="stat-label">${k}</div><div class="stat-val">${esc(v)}</div></div>`).join('')
+        + `<button type="button" id="nd-stat-ports-btn" class="stat-box stat-btn ${activePortTab ? 'is-active' : ''}" title="${esc(allowPortsRaw || '不限制')}">
+            <div class="stat-head"><span class="stat-label">允许端口</span><span class="stat-link">列表 ›</span></div>
+            <div class="stat-val">${parsedPorts.unrestricted ? '不限制' : `${parsedPorts.totalPorts.toLocaleString()} 个`}</div>
+            <div class="stat-sub">${parsedPorts.unrestricted ? `已占用 ${usedPorts.length} 个` : `已用 ${usedInAllowed} · 空闲 ${freePortCount.toLocaleString()}`}</div>
+          </button>`;
+      $('#nd-stat-ports-btn')?.addEventListener('click', () => switchNodeTab('ports'));
+
+      $('#nd-ports-summary').textContent = usedPorts.length
+        ? `已占用 ${usedPorts.length} 个远程端口${usedPorts.length <= 6 ? `（${usedPorts.join(', ')}）` : ''}`
+        : '暂无已占用的远程端口';
+      renderNodePortsTab();
 
       const ptb = $('#nd-proxies-tbody');
       ptb.innerHTML = proxies.length ? proxies.map((p) => {
@@ -1173,8 +1455,10 @@
     try {
       state.backups = await api('/api/v1/backups');
       renderDeployBackups();
+      renderHeroSummary();
     } catch {
       state.backups = [];
+      renderHeroSummary();
     }
   }
 
@@ -1721,6 +2005,7 @@
       state.clients = await api('/api/v1/clients');
       $('#nav-client-count').textContent = state.clients.length;
       renderClients();
+      renderHeroSummary();
     } catch (err) { toast(err.message, 'err'); }
   }
 
