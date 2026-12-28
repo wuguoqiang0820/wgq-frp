@@ -10,7 +10,7 @@ import vm from 'node:vm';
 
 import * as hostPlugin from '../index.js';
 import { expectedAssetName, managedBinaryPath, parseSha256Sums } from '../lib/bootstrap.js';
-import { FrpdeckBridge, resolveFrpdeckBinary } from '../lib/bridge.js';
+import { FrpdeckBridge, renderSystemdUnit, resolveFrpdeckBinary } from '../lib/bridge.js';
 import { createFrpdeckToolsController } from '../lib/tools.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -360,6 +360,25 @@ test('FrpdeckBridge refuses local service start/install/bootstrap when targeting
   if (process.platform === 'linux') {
     await assert.rejects(() => bridge.installSystemdService(), /远端主机/);
   }
+});
+
+test('renderSystemdUnit leaves WorkingDirectory unquoted so systemd accepts absolute paths', () => {
+  const unit = renderSystemdUnit({
+    workingDirectory: '/opt/dsh/plugins/frpdeck 100%',
+    dataDir: '/home/alice/.frpdeck',
+    bin: '/home/alice/.frpdeck/bin/frpdeck',
+    addr: '127.0.0.1:17500',
+  });
+  assert.match(unit, /^WorkingDirectory=\/opt\/dsh\/plugins\/frpdeck 100%%$/m);
+  assert.doesNotMatch(unit, /^WorkingDirectory="/m);
+  assert.match(unit, /^Environment="FRPDECK_HOME=\/home\/alice\/\.frpdeck"$/m);
+  assert.match(unit, /^ExecStart="\/home\/alice\/\.frpdeck\/bin\/frpdeck" serve --addr "127\.0\.0\.1:17500" --home "\/home\/alice\/\.frpdeck"$/m);
+  assert.throws(() => renderSystemdUnit({
+    workingDirectory: 'relative/dir',
+    dataDir: '/home/alice/.frpdeck',
+    bin: '/home/alice/.frpdeck/bin/frpdeck',
+    addr: '127.0.0.1:17500',
+  }), /绝对路径/);
 });
 
 test('Kernel bootstrap downloads release asset, enforces SHA256 verification, and resolves managed binary', async () => {

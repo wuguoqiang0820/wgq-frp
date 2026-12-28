@@ -115,6 +115,37 @@ function quoteSystemdArg(val) {
   return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%')}"`;
 }
 
+function formatSystemdPath(val) {
+  const s = String(val ?? '');
+  if (/[\r\n\0]/.test(s)) {
+    throw new Error('路径包含非法控制字符');
+  }
+  if (!path.isAbsolute(s)) {
+    throw new Error(`systemd 路径必须为绝对路径: ${s}`);
+  }
+  return s.replace(/%/g, '%%');
+}
+
+export function renderSystemdUnit({ workingDirectory, dataDir, bin, addr }) {
+  return [
+    '[Unit]',
+    'Description=FRPDeck local control plane and built-in frpc daemon',
+    'After=network-online.target',
+    '',
+    '[Service]',
+    'Type=simple',
+    `WorkingDirectory=${formatSystemdPath(workingDirectory)}`,
+    `Environment=${quoteSystemdArg(`FRPDECK_HOME=${dataDir}`)}`,
+    `ExecStart=${quoteSystemdArg(bin)} serve --addr ${quoteSystemdArg(addr)} --home ${quoteSystemdArg(dataDir)}`,
+    'Restart=on-failure',
+    'RestartSec=3s',
+    '',
+    '[Install]',
+    'WantedBy=default.target',
+    '',
+  ].join('\n');
+}
+
 export function resolveFrpdeckHome() {
   return process.env.FRPDECK_HOME || path.join(os.homedir(), '.frpdeck');
 }
@@ -576,23 +607,12 @@ export class FrpdeckBridge {
     }
     const unitFile = this._unitPath();
     fs.mkdirSync(path.dirname(unitFile), { recursive: true });
-    const unit = [
-      '[Unit]',
-      'Description=FRPDeck local control plane and built-in frpc daemon',
-      'After=network-online.target',
-      '',
-      '[Service]',
-      'Type=simple',
-      `WorkingDirectory=${quoteSystemdArg(this.pluginRoot)}`,
-      `Environment=${quoteSystemdArg(`FRPDECK_HOME=${this.dataDir}`)}`,
-      `ExecStart=${quoteSystemdArg(bin)} serve --addr ${quoteSystemdArg(formatHostPort(t.hostname, t.port))} --home ${quoteSystemdArg(this.dataDir)}`,
-      'Restart=on-failure',
-      'RestartSec=3s',
-      '',
-      '[Install]',
-      'WantedBy=default.target',
-      '',
-    ].join('\n');
+    const unit = renderSystemdUnit({
+      workingDirectory: this.pluginRoot,
+      dataDir: this.dataDir,
+      bin,
+      addr: formatHostPort(t.hostname, t.port),
+    });
     fs.writeFileSync(unitFile, unit, { mode: 0o644 });
     await runCmd('systemctl', ['--user', 'daemon-reload'], 8000);
     await runCmd('systemctl', ['--user', 'enable', SYSTEMD_UNIT_NAME], 8000);
