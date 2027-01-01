@@ -697,3 +697,83 @@ test('FrpdeckBridge optional wgqAuth injection: exposes authHub in /meta and inj
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('FrpdeckBridge persists custom port usage notes via /port-notes and rejects invalid keys', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'frpdeck-port-notes-'));
+  let routeHandler = null;
+  const ctx = {
+    get(svc) {
+      if (svc === 'webServer') {
+        return { register(def) { routeHandler = def.handler; return () => { routeHandler = null; }; } };
+      }
+      return null;
+    },
+  };
+  const bridge = new FrpdeckBridge(ctx, { dataDir: tmpDir, targetUrl: 'http://127.0.0.1:17500' });
+  bridge.start();
+  const proxyHost = await makeMockServer((req, res) => routeHandler(req, res));
+
+  try {
+    const emptyRes = await httpRequest(`${proxyHost.url}/api/frpdeck/port-notes`);
+    assert.equal(emptyRes.status, 200);
+    assert.deepEqual(emptyRes.json.data, {});
+
+    const saveRes = await httpRequest(`${proxyHost.url}/api/frpdeck/port-notes`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'node_1', key: '18081', note: 'B860M Orca 远程 Runtime (→ 6768)' }),
+    });
+    assert.equal(saveRes.status, 200);
+    assert.equal(saveRes.json.data.node_1['18081'], 'B860M Orca 远程 Runtime (→ 6768)');
+
+    const stcpRes = await httpRequest(`${proxyHost.url}/api/frpdeck/port-notes`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'node_1', key: 'stcp:wgq-ssh', note: 'B860M SSH 应急救生通道' }),
+    });
+    assert.equal(stcpRes.status, 200);
+    assert.equal(stcpRes.json.data.node_1['stcp:wgq-ssh'], 'B860M SSH 应急救生通道');
+
+    // Empty note removes the custom override cleanly
+    const clearRes = await httpRequest(`${proxyHost.url}/api/frpdeck/port-notes`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'node_1', key: '18081', note: '   ' }),
+    });
+    assert.equal(clearRes.status, 200);
+    assert.equal(clearRes.json.data.node_1['18081'], undefined);
+    assert.equal(clearRes.json.data.node_1['stcp:wgq-ssh'], 'B860M SSH 应急救生通道');
+
+    // Sanitize newlines and verify concurrent saves leave no stray .tmp files
+    const [r1, r2] = await Promise.all([
+      httpRequest(`${proxyHost.url}/api/frpdeck/port-notes`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'node_1', key: '18082', note: '第一行\n第二行' }),
+      }),
+      httpRequest(`${proxyHost.url}/api/frpdeck/port-notes`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'node_1', key: 'infra:bind', note: '核心接入口' }),
+      }),
+    ]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(r1.json.data.node_1['18082'], '第一行 第二行');
+    const strayTmp = fs.readdirSync(tmpDir).filter(f => f.endsWith('.tmp'));
+    assert.deepEqual(strayTmp, []);
+
+    // Reject prototype pollution / forbidden keys
+    const badRes = await httpRequest(`${proxyHost.url}/api/frpdeck/port-notes`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: '__proto__', key: '18081', note: 'x' }),
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal(badRes.json.ok, false);
+  } finally {
+    bridge.dispose();
+    await proxyHost.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

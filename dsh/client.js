@@ -16,6 +16,8 @@ window.__ModuleLoader__.load({
       nodes: [],
       clients: [],
       backups: [],
+      portNotes: {},
+      rescue: null,
       settings: { frpVersion: '', mirror: '' },
       loading: false,
       togglingTools: false,
@@ -62,8 +64,14 @@ window.__ModuleLoader__.load({
       shared.error = '';
       emitStore();
       try {
-        const meta = await apiFetch(`${BASE}/meta`);
+        const [meta, portNotes, rescue] = await Promise.all([
+          apiFetch(`${BASE}/meta`),
+          apiFetch(`${BASE}/port-notes`).catch(() => ({})),
+          apiFetch(`${BASE}/rescue/status`).catch(() => null),
+        ]);
         shared.meta = meta;
+        shared.portNotes = (portNotes && typeof portNotes === 'object') ? portNotes : {};
+        shared.rescue = rescue;
         if (meta && meta.ready) {
           const [nodes, clients, backups, settings] = await Promise.all([
             apiFetch(`${API}/nodes`),
@@ -108,6 +116,26 @@ window.__ModuleLoader__.load({
       } finally {
         shared.togglingTools = false;
         emitStore();
+      }
+    }
+
+    async function savePortNote(scope, key, note) {
+      const nextNotes = await apiFetch(`${BASE}/port-notes`, {
+        method: 'PUT',
+        body: { scope, key, note },
+      });
+      shared.portNotes = (nextNotes && typeof nextNotes === 'object') ? nextNotes : {};
+      emitStore();
+      return shared.portNotes;
+    }
+
+    async function refreshRescue() {
+      try {
+        shared.rescue = await apiFetch(`${BASE}/rescue/status`);
+        emitStore();
+        return shared.rescue;
+      } catch {
+        return shared.rescue;
       }
     }
 
@@ -253,27 +281,225 @@ window.__ModuleLoader__.load({
       return { raw: str, unrestricted: items.length === 0, items, totalPorts };
     }
 
-    function buildPortRows(parsed, usedMap) {
+    function inferFrpTunnelPurpose(proxy, clientHost = '') {
+      if (!proxy) return '';
+      const name = String(proxy.name || '').toLowerCase();
+      const type = String(proxy.type || '').toLowerCase();
+      const lp = Number(proxy.conf?.localPort || 0);
+      const rp = Number(proxy.conf?.remotePort || 0);
+
+      let service = '';
+      if (name.includes('orca') || lp === 6768) service = 'Orca 远程 Runtime 接入';
+      else if (name.includes('ssh') || lp === 22) service = 'SSH 远程登录';
+      else if (name.includes('rustdesk') || lp === 21118 || lp === 21116) service = 'RustDesk 远程直连';
+      else if (name.includes('rdp') || lp === 3389) service = 'Windows RDP 远程桌面';
+      else if (name.includes('pg') || name.includes('postgres') || lp === 5432) service = 'PostgreSQL 数据库';
+      else if (name.includes('minio') || name.includes('s3') || lp === 9000 || lp === 19000 || lp === 19001) service = 'MinIO 对象存储';
+      else if (name.includes('mysql') || lp === 3306) service = 'MySQL 数据库';
+      else if (name.includes('redis') || lp === 6379) service = 'Redis 缓存服务';
+      else if (type === 'http' || type === 'https' || name.includes('web') || name.includes('http') || lp === 80 || lp === 443) service = 'Web / HTTP 服务';
+      else service = `${String(type || 'tcp').toUpperCase()} 穿透隧道`;
+
+      const isSecret = type === 'stcp' || type === 'xtcp' || type === 'sudp';
+      const detail = [];
+      if (lp > 0) detail.push(`→ :${lp}`);
+      if (isSecret) detail.push('隐身通道，不占公网端口');
+      else if (rp > 0 && !lp) detail.push(`公网 :${rp}`);
+
+      const prefix = clientHost ? `${clientHost} · ` : '';
+      return `${prefix}${service}${detail.length ? `（${detail.join('，')}）` : ''}`;
+    }
+
+    function buildFrpInfraPorts(node, info, meta, nodeNotes = {}) {
+      const rows = [];
+      const add = (key, scopeLabel, scopeBadge, proto, addr, copyPort, defaultPurpose, stateText = '运行中', stateOk = true) => {
+        const customNote = String(nodeNotes[key] || '').trim();
+        rows.push({
+          key,
+          scopeLabel,
+          scopeBadge,
+          proto,
+          addr,
+          copyPort: String(copyPort || ''),
+          defaultPurpose,
+          customNote,
+          purpose: customNote || defaultPurpose,
+          isCustom: Boolean(customNote),
+          stateText,
+          stateOk,
+        });
+      };
+
+      const bindPort = Number(info?.bindPort || node.bindPort || 7000);
+      add(
+        'infra:bind',
+        '远端公网',
+        'fd-badge-warn',
+        'TCP',
+        `${node.host}:${bindPort}`,
+        bindPort,
+        'FRP 核心接入与数据口（供各内网机 frpc 登录、承载 TCP/UDP/STCP 隧道）',
+        '监听中',
+        true,
+      );
+
+      if (node.hubEnabled) {
+        const hubPort = Number(node.hubPort || 7500);
+        add(
+          'infra:hub',
+          '远端公网',
+          'fd-badge-info',
+          'HTTPS',
+          `${node.host}:${hubPort}`,
+          hubPort,
+          'FRPDeck 远程 Hub 控制面（多账号管理、在线编辑 frps.toml 与实时监控）',
+          node.hubLoggedIn ? '已登录' : '待登录',
+          Boolean(node.hubLoggedIn),
+        );
+      } else if (Number(node.dashboardPort || 0) > 0) {
+        add(
+          'infra:dashboard',
+          '远端服务端',
+          'fd-badge-info',
+          'HTTP',
+          `${node.host}:${node.dashboardPort}`,
+          node.dashboardPort,
+          'frps 原生 Dashboard 管理与状态监控面板',
+          '监听中',
+          true,
+        );
+      }
+
+      if (Number(info?.vhostHTTPPort || 0) > 0) {
+        add('infra:vhost-http', '远端公网', 'fd-badge-ok', 'HTTP', `${node.host}:${info.vhostHTTPPort}`, info.vhostHTTPPort, 'HTTP 虚拟主机域名转发入口');
+      }
+      if (Number(info?.vhostHTTPSPort || 0) > 0) {
+        add('infra:vhost-https', '远端公网', 'fd-badge-ok', 'HTTPS', `${node.host}:${info.vhostHTTPSPort}`, info.vhostHTTPSPort, 'HTTPS 虚拟主机域名转发入口');
+      }
+      if (Number(info?.kcpBindPort || 0) > 0) {
+        add('infra:kcp', '远端公网', 'fd-badge-purple', 'UDP/KCP', `${node.host}:${info.kcpBindPort}`, info.kcpBindPort, 'KCP 弱网加速传输监听口');
+      }
+      if (Number(info?.quicBindPort || 0) > 0) {
+        add('infra:quic', '远端公网', 'fd-badge-purple', 'UDP/QUIC', `${node.host}:${info.quicBindPort}`, info.quicBindPort, 'QUIC 加速传输监听口');
+      }
+
+      let localAddr = '127.0.0.1:17500';
+      let localPort = '17500';
+      try {
+        const u = new URL(meta?.targetUrl || 'http://127.0.0.1:17500');
+        localPort = u.port || (u.protocol === 'https:' ? '443' : '80');
+        localAddr = `${u.hostname}:${localPort}`;
+      } catch {}
+      add(
+        'infra:local-ctrl',
+        '本机回环',
+        'fd-badge-subtle',
+        'HTTP',
+        localAddr,
+        localPort,
+        '本机 FRPDeck Web/API 控制面（仅限本机访问，供 DSH 插件与 CLI 调用）',
+        meta?.ready ? '运行中' : '未就绪',
+        Boolean(meta?.ready),
+      );
+
+      return rows;
+    }
+
+    function buildPortRows(parsed, usedMap, proxies = [], clients = [], nodeNotes = {}) {
+      const clientHostById = new Map();
+      for (const c of (clients || [])) {
+        const cid = String(c.clientID || c.key || '');
+        if (cid && c.hostname) clientHostById.set(cid, String(c.hostname));
+      }
+      const proxyByPort = new Map();
+      const secretProxies = [];
+      for (const p of (proxies || [])) {
+        const rp = Number(p?.conf?.remotePort || 0);
+        if (rp > 0) {
+          const pk = String(rp);
+          const prev = proxyByPort.get(pk);
+          if (!prev || (prev.status !== 'online' && p.status === 'online')) {
+            proxyByPort.set(pk, p);
+          }
+        } else {
+          const t = String(p.type || '').toLowerCase();
+          if (t === 'stcp' || t === 'xtcp' || t === 'sudp' || t === 'http' || t === 'https') {
+            secretProxies.push(p);
+          }
+        }
+      }
+
       const usedEntries = Object.entries(usedMap || {})
         .map(([p, name]) => ({ port: Number(p), portStr: String(p), name: String(name || '') }))
         .sort((a, b) => a.port - b.port);
       const rows = [];
       const covered = new Set();
 
-      if (parsed.unrestricted) {
-        for (const u of usedEntries) {
+      const makePortRow = ({ key, port, portStr, usedBy, extra = false }) => {
+        const proxy = proxyByPort.get(portStr) || null;
+        const clientHost = proxy ? (clientHostById.get(String(proxy.clientID || '')) || '') : '';
+        const customNote = String(nodeNotes[portStr] || '').trim();
+        const autoPurpose = proxy
+          ? inferFrpTunnelPurpose(proxy, clientHost)
+          : (usedBy ? `由隧道 ${usedBy} 占用` : '空闲可分配（未被占用）');
+        const purpose = customNote || autoPurpose;
+        return {
+          key,
+          kind: 'port',
+          noteKey: portStr,
+          port,
+          label: `:${portStr}`,
+          copyPort: portStr,
+          status: usedBy ? 'used' : 'free',
+          usedBy,
+          proxy,
+          clientHost,
+          customNote,
+          autoPurpose,
+          purpose,
+          isCustom: Boolean(customNote),
+          extra,
+          count: 1,
+          searchText: `${portStr} ${usedBy} ${clientHost} ${purpose}`.toLowerCase(),
+        };
+      };
+
+      const appendSecretRows = () => {
+        for (const p of secretProxies) {
+          const t = String(p.type || 'stcp').toLowerCase();
+          const noteKey = `${t}:${p.name}`;
+          const clientHost = clientHostById.get(String(p.clientID || '')) || '';
+          const customNote = String(nodeNotes[noteKey] || '').trim();
+          const autoPurpose = inferFrpTunnelPurpose(p, clientHost);
+          const purpose = customNote || autoPurpose;
+          const domainLabel = ((p.conf?.customDomains || []).join(', ') || p.conf?.subdomain || '');
           rows.push({
-            key: `u:${u.portStr}`,
-            kind: 'port',
-            port: u.port,
-            label: `:${u.portStr}`,
-            copyPort: u.portStr,
-            status: 'used',
-            usedBy: u.name,
+            key: `sec:${noteKey}`,
+            kind: 'secret',
+            noteKey,
+            label: domainLabel || '隐身（无公网口）',
+            proto: t.toUpperCase(),
+            copyPort: p.name,
+            status: 'secret',
+            online: p.status === 'online',
+            usedBy: p.name,
+            proxy: p,
+            clientHost,
+            customNote,
+            autoPurpose,
+            purpose,
+            isCustom: Boolean(customNote),
             count: 1,
-            searchText: `${u.portStr} ${u.name}`.toLowerCase(),
+            searchText: `${t} ${p.name} ${domainLabel} ${clientHost} ${purpose} stcp 隐身`.toLowerCase(),
           });
         }
+      };
+
+      if (parsed.unrestricted) {
+        for (const u of usedEntries) {
+          rows.push(makePortRow({ key: `u:${u.portStr}`, port: u.port, portStr: u.portStr, usedBy: u.name }));
+        }
+        appendSecretRows();
         return rows;
       }
 
@@ -282,15 +508,21 @@ window.__ModuleLoader__.load({
 
       for (const item of parsed.items) {
         if (Number.isNaN(item.start)) {
+          const customNote = String(nodeNotes[item.raw] || '').trim();
           rows.push({
             key: `raw:${item.raw}`,
             kind: 'raw',
+            noteKey: item.raw,
             label: item.raw,
             copyPort: item.raw,
             status: 'free',
             usedBy: '',
+            customNote,
+            autoPurpose: '自定义端口规则',
+            purpose: customNote || '自定义端口规则',
+            isCustom: Boolean(customNote),
             count: 1,
-            searchText: item.raw.toLowerCase(),
+            searchText: `${item.raw} ${customNote}`.toLowerCase(),
           });
           continue;
         }
@@ -301,52 +533,43 @@ window.__ModuleLoader__.load({
             const ps = String(p);
             const usedBy = (usedMap && usedMap[ps]) || '';
             if (usedBy) covered.add(ps);
-            rows.push({
-              key: `p:${ps}`,
-              kind: 'port',
-              port: p,
-              label: `:${ps}`,
-              copyPort: ps,
-              status: usedBy ? 'used' : 'free',
-              usedBy,
-              count: 1,
-              searchText: `${ps} ${usedBy}`.toLowerCase(),
-            });
+            rows.push(makePortRow({ key: `p:${ps}`, port: p, portStr: ps, usedBy }));
           }
         } else {
           const inRangeUsed = usedEntries.filter(u => u.port >= item.start && u.port <= item.end);
           for (const u of inRangeUsed) covered.add(u.portStr);
+          const rangeKey = `${item.start}-${item.end}`;
+          const customNote = String(nodeNotes[rangeKey] || '').trim();
+          const autoPurpose = inRangeUsed.length
+            ? `端口池（已分配 ${inRangeUsed.length} 个映射）`
+            : `空闲端口池（共 ${item.count.toLocaleString()} 个端口）`;
+          const purpose = customNote || autoPurpose;
           rows.push({
-            key: `r:${item.start}-${item.end}`,
+            key: `r:${rangeKey}`,
             kind: 'range',
+            noteKey: rangeKey,
             start: item.start,
             end: item.end,
             label: `${item.start} – ${item.end}`,
-            copyPort: `${item.start}-${item.end}`,
+            copyPort: rangeKey,
             status: inRangeUsed.length ? 'used' : 'free',
             usedEntries: inRangeUsed,
             usedBy: inRangeUsed.map(u => `${u.portStr}(${u.name})`).join(', '),
+            customNote,
+            autoPurpose,
+            purpose,
+            isCustom: Boolean(customNote),
             count: item.count,
-            searchText: `${item.start}-${item.end} ${inRangeUsed.map(u => `${u.portStr} ${u.name}`).join(' ')}`.toLowerCase(),
+            searchText: `${rangeKey} ${inRangeUsed.map(u => `${u.portStr} ${u.name}`).join(' ')} ${purpose}`.toLowerCase(),
           });
         }
       }
 
       for (const u of usedEntries) {
         if (covered.has(u.portStr)) continue;
-        rows.push({
-          key: `extra:${u.portStr}`,
-          kind: 'port',
-          port: u.port,
-          label: `:${u.portStr}`,
-          copyPort: u.portStr,
-          status: 'used',
-          usedBy: u.name,
-          extra: true,
-          count: 1,
-          searchText: `${u.portStr} ${u.name}`.toLowerCase(),
-        });
+        rows.push(makePortRow({ key: `extra:${u.portStr}`, port: u.port, portStr: u.portStr, usedBy: u.name, extra: true }));
       }
+      appendSecretRows();
       return rows;
     }
 
@@ -513,7 +736,7 @@ window.__ModuleLoader__.load({
     }
 
     // ---------- Node Detail Panel ----------
-    function NodeDetailPanel({ node, onClose, onRefreshNodes, onOpenHubLogin, onOpenSSHReg, onOpenSSHUninstall, onOpenCreateClient, notify }) {
+    function NodeDetailPanel({ node, meta, portNotes, onClose, onRefreshNodes, onOpenHubLogin, onOpenSSHReg, onOpenSSHUninstall, onOpenCreateClient, notify }) {
       const [tab, setTab] = useState('proxies');
       const [ov, setOv] = useState(null);
       const [loading, setLoading] = useState(false);
@@ -526,6 +749,8 @@ window.__ModuleLoader__.load({
       const [newPass, setNewPass] = useState('');
       const [portQuery, setPortQuery] = useState('');
       const [portFilter, setPortFilter] = useState('all');
+      const [noteModal, setNoteModal] = useState(null);
+      const [noteSaving, setNoteSaving] = useState(false);
       const [busy, setBusy] = useState('');
       const reqSeqRef = useRef({ ov: 0, cfg: 0, users: 0 });
 
@@ -538,7 +763,17 @@ window.__ModuleLoader__.load({
         setLoading(true);
         try {
           const data = await apiFetch(`${API}/nodes/${encodeURIComponent(node.id)}/overview`);
-          if (seq === reqSeqRef.current.ov) setOv(data);
+          if (seq === reqSeqRef.current.ov) {
+            setOv(data);
+            const liveAllow = data?.serverInfo?.allowPortsStr;
+            if (typeof liveAllow === 'string') {
+              const target = shared.nodes.find(x => x.id === node.id);
+              if (target && target.allowPorts !== liveAllow) {
+                target.allowPorts = liveAllow;
+                emitStore();
+              }
+            }
+          }
         } catch (err) {
           if (seq === reqSeqRef.current.ov) notify(err.message, 'err');
         } finally {
@@ -680,22 +915,57 @@ window.__ModuleLoader__.load({
       const info = ov?.serverInfo || {};
       const proxies = ov?.proxies || [];
       const clients = ov?.clients || [];
+      const clientHostById = new Map();
+      for (const c of clients) {
+        const cid = String(c.clientID || c.key || '');
+        if (cid && c.hostname) clientHostById.set(cid, String(c.hostname));
+      }
+      const nodeNotes = (portNotes && portNotes[node.id]) || {};
+      const infraPorts = buildFrpInfraPorts(node, info, meta, nodeNotes);
       const usedPortsMap = ov?.usedPorts || {};
       const usedPorts = Object.keys(usedPortsMap).sort((a, b) => Number(a) - Number(b));
       const allowPortsRaw = info.allowPortsStr || node.allowPorts || '';
       const parsedPorts = parseAllowPorts(allowPortsRaw);
-      const portRows = buildPortRows(parsedPorts, usedPortsMap);
+      const portRows = buildPortRows(parsedPorts, usedPortsMap, proxies, clients, nodeNotes);
+      const secretRowCount = portRows.filter(r => r.kind === 'secret').length;
       const usedInAllowed = parsedPorts.unrestricted
         ? usedPorts.length
-        : portRows.reduce((acc, r) => acc + (r.extra ? 0 : (r.kind === 'range' ? r.usedEntries.length : (r.status === 'used' ? 1 : 0))), 0);
+        : portRows.reduce((acc, r) => acc + (r.extra || r.kind === 'secret' ? 0 : (r.kind === 'range' ? r.usedEntries.length : (r.status === 'used' ? 1 : 0))), 0);
       const freePortCount = parsedPorts.unrestricted ? null : Math.max(0, parsedPorts.totalPorts - usedInAllowed);
       const normalizedPortQuery = portQuery.trim().toLowerCase();
       const filteredPortRows = portRows.filter(row => {
         if (portFilter === 'used' && row.status !== 'used') return false;
         if (portFilter === 'free' && row.status !== 'free') return false;
+        if (portFilter === 'secret' && row.kind !== 'secret') return false;
         if (normalizedPortQuery && !row.searchText.includes(normalizedPortQuery)) return false;
         return true;
       });
+
+      function openPortNoteEditor({ key, title, autoPurpose, currentNote }) {
+        setNoteModal({
+          scope: node.id,
+          key,
+          title,
+          autoPurpose: autoPurpose || '',
+          value: currentNote || '',
+        });
+      }
+
+      async function handleSavePortNote(e, forceClear = false) {
+        if (e) e.preventDefault();
+        if (!noteModal) return;
+        setNoteSaving(true);
+        try {
+          const val = forceClear ? '' : String(noteModal.value || '').trim();
+          await savePortNote(noteModal.scope, noteModal.key, val);
+          notify(val ? '端口用途备注已保存' : '已清除自定义备注，恢复自动识别', 'ok');
+          setNoteModal(null);
+        } catch (err) {
+          notify(err.message, 'err');
+        } finally {
+          setNoteSaving(false);
+        }
+      }
 
       return h('div', { className: 'fd-card fd-detail-panel' },
         h('div', { className: 'fd-detail-banner' },
@@ -760,12 +1030,12 @@ window.__ModuleLoader__.load({
             parsedPorts.unrestricted ? '不限制' : `${parsedPorts.totalPorts.toLocaleString()} 个`),
           h('div', { className: 'fd-stat-sub' },
             parsedPorts.unrestricted
-              ? `已占用 ${usedPorts.length} 个`
-              : `已用 ${usedInAllowed} · 空闲 ${freePortCount.toLocaleString()}`))),
+              ? `已占用 ${usedPorts.length} 个${secretRowCount ? ` · 隐身 ${secretRowCount}` : ''}`
+              : `已用 ${usedInAllowed} · 空闲 ${freePortCount.toLocaleString()}${secretRowCount ? ` · 隐身 ${secretRowCount}` : ''}`))),
 
         h('div', { className: 'fd-subtabs' },
           h('button', { type: 'button', className: `fd-subtab${tab === 'proxies' ? ' is-active' : ''}`, onClick: () => setTab('proxies') }, `在线隧道 (${proxies.length})`),
-          h('button', { type: 'button', className: `fd-subtab${tab === 'ports' ? ' is-active' : ''}`, onClick: () => setTab('ports') }, parsedPorts.unrestricted ? `端口列表 (${usedPorts.length})` : `允许端口 (${parsedPorts.totalPorts})`),
+          h('button', { type: 'button', className: `fd-subtab${tab === 'ports' ? ' is-active' : ''}`, onClick: () => setTab('ports') }, parsedPorts.unrestricted ? `端口用途 (${infraPorts.length + portRows.length})` : `端口用途 (${parsedPorts.totalPorts}${secretRowCount ? `+${secretRowCount}` : ''})`),
           h('button', { type: 'button', className: `fd-subtab${tab === 'clients' ? ' is-active' : ''}`, onClick: () => setTab('clients') }, `已连客户端 (${clients.length})`),
           isAdmin ? h('button', { type: 'button', className: `fd-subtab${tab === 'ops' ? ' is-active' : ''}`, onClick: () => setTab('ops') }, '运维与日志') : null,
           isAdmin ? h('button', { type: 'button', className: `fd-subtab${tab === 'config' ? ' is-active' : ''}`, onClick: () => setTab('config') }, 'frps.toml') : null,
@@ -777,9 +1047,9 @@ window.__ModuleLoader__.load({
             h('div', { className: 'fd-row', style: { gap: '8px' } },
               h('span', { className: 'fd-muted fd-xs' },
                 usedPorts.length
-                  ? `已占用 ${usedPorts.length} 个远程端口${usedPorts.length <= 6 ? `（${usedPorts.join(', ')}）` : ''}`
-                  : '暂无已占用远程端口'),
-              h('button', { type: 'button', className: 'fd-link-btn', onClick: () => setTab('ports') }, '查看全部端口 ›')),
+                  ? `已占用 ${usedPorts.length} 个远程端口${usedPorts.length <= 6 ? `（${usedPorts.join(', ')}）` : ''}${secretRowCount ? ` · 另含 ${secretRowCount} 条隐身隧道` : ''}`
+                  : (secretRowCount ? `暂无公网映射端口 · 当前 ${secretRowCount} 条隐身隧道在线` : '暂无已占用远程端口')),
+              h('button', { type: 'button', className: 'fd-link-btn', onClick: () => setTab('ports') }, '查看全部端口用途 ›')),
             isAdmin ? h('button', {
               type: 'button',
               className: 'fd-btn fd-btn-xs',
@@ -793,20 +1063,72 @@ window.__ModuleLoader__.load({
             }, '清理离线隧道') : null),
           h('div', { className: 'fd-table-wrap' },
             h('table', { className: 'fd-table' },
-              h('thead', null, h('tr', null, ['隧道名', '类型', '状态', '远端端口 / 域名', '连接数', '今日入 / 出'].map(c => h('th', { key: c }, c)))),
+              h('thead', null, h('tr', null, ['隧道名', '类型', '状态', '远端端口 / 域名', '端口用途 / 来源', '连接数', '今日入 / 出', '操作'].map(c => h('th', { key: c }, c)))),
               h('tbody', null, proxies.length ? proxies.map(p => {
-                const remote = p.conf?.remotePort ? `:${p.conf.remotePort}` : ((p.conf?.customDomains || []).join(', ') || p.conf?.subdomain || '-');
+                const rp = Number(p.conf?.remotePort || 0);
+                const t = String(p.type || '').toLowerCase();
+                const isSecret = !rp && (t === 'stcp' || t === 'xtcp' || t === 'sudp');
+                const remote = rp ? `:${rp}` : ((p.conf?.customDomains || []).join(', ') || p.conf?.subdomain || (isSecret ? '隐身（无公网口）' : '-'));
+                const noteKey = rp ? String(rp) : `${t}:${p.name}`;
+                const clientHost = clientHostById.get(String(p.clientID || '')) || '';
+                const customNote = String(nodeNotes[noteKey] || '').trim();
+                const autoPurpose = inferFrpTunnelPurpose(p, clientHost);
+                const purposeText = customNote || autoPurpose;
                 return h('tr', { key: `${p.type}:${p.name}` },
                   h('td', { className: 'fd-mono fd-strong' }, p.name),
                   h('td', null, h('span', { className: `fd-badge ${protoBadgeClass(p.type)}` }, String(p.type || '').toUpperCase())),
                   h('td', null, h('span', { className: `fd-badge ${p.status === 'online' ? 'fd-badge-ok' : 'fd-badge-subtle'}` },
                     h('span', { className: `fd-dot-sm ${p.status === 'online' ? 'is-ok' : 'is-subtle'}` }), p.status)),
                   h('td', { className: 'fd-mono' }, remote),
+                  h('td', null,
+                    h('div', { className: 'fd-xs' }, purposeText),
+                    clientHost && customNote ? h('div', { className: 'fd-muted fd-mono fd-xs' }, clientHost) : null),
                   h('td', { className: 'fd-mono' }, String(p.curConns || 0)),
-                  h('td', { className: 'fd-mono fd-muted' }, `${formatBytes(p.todayTrafficIn)} / ${formatBytes(p.todayTrafficOut)}`));
-              }) : h('tr', null, h('td', { colSpan: 6, className: 'fd-muted fd-center' }, '当前暂无在线隧道')))))) : null,
+                  h('td', { className: 'fd-mono fd-muted' }, `${formatBytes(p.todayTrafficIn)} / ${formatBytes(p.todayTrafficOut)}`),
+                  h('td', null, h('button', {
+                    type: 'button',
+                    className: 'fd-btn fd-btn-ghost fd-btn-xs',
+                    onClick: () => openPortNoteEditor({
+                      key: noteKey,
+                      title: rp ? `编辑端口 :${rp}（${p.name}）用途` : `编辑隧道 ${p.name}（${t.toUpperCase()}）用途`,
+                      autoPurpose,
+                      currentNote: customNote,
+                    }),
+                  }, '编辑用途')));
+              }) : h('tr', null, h('td', { colSpan: 8, className: 'fd-muted fd-center' }, '当前暂无在线隧道')))))) : null,
 
-        tab === 'ports' ? h('div', { className: 'fd-stack', style: { gap: '10px' } },
+        tab === 'ports' ? h('div', { className: 'fd-stack', style: { gap: '12px' } },
+          h('div', { className: 'fd-subcard fd-stack', style: { gap: '8px' } },
+            h('div', { className: 'fd-row fd-between' },
+              h('div', null,
+                h('div', { className: 'fd-strong' }, 'FRP 自身基础端口用途（服务端 + 本机控制面）'),
+                h('div', { className: 'fd-muted fd-xs' }, '展示 frps 核心接入、Hub 控制面与本机服务所占端口，避免与 EasyTier 等其他服务冲突。')),
+              h('span', { className: 'fd-badge fd-badge-subtle fd-mono' }, `${infraPorts.length} 个基础端口`)),
+            h('div', { className: 'fd-table-wrap' },
+              h('table', { className: 'fd-table' },
+                h('thead', null, h('tr', null, ['归属', '协议 / 地址', '端口用途', '状态', '操作'].map(c => h('th', { key: c }, c)))),
+                h('tbody', null, infraPorts.map(ip => h('tr', { key: ip.key },
+                  h('td', null, h('span', { className: `fd-badge ${ip.scopeBadge}` }, ip.scopeLabel)),
+                  h('td', { className: 'fd-mono fd-strong' },
+                    h('span', { className: 'fd-badge fd-badge-subtle', style: { marginRight: '6px' } }, ip.proto),
+                    ip.addr),
+                  h('td', null,
+                    h('div', { className: 'fd-xs' }, ip.purpose),
+                    ip.isCustom ? h('span', { className: 'fd-badge fd-badge-info', style: { marginTop: '3px' } }, '自定义备注') : null),
+                  h('td', null, h('span', { className: `fd-badge ${ip.stateOk ? 'fd-badge-ok' : 'fd-badge-warn'}` }, ip.stateText)),
+                  h('td', null, h('div', { className: 'fd-actions' },
+                    h('button', { type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', onClick: () => copyText(ip.addr, notify) }, '复制地址'),
+                    h('button', {
+                      type: 'button',
+                      className: 'fd-btn fd-btn-ghost fd-btn-xs',
+                      onClick: () => openPortNoteEditor({
+                        key: ip.key,
+                        title: `编辑基础端口 ${ip.addr} 用途`,
+                        autoPurpose: ip.defaultPurpose,
+                        currentNote: ip.customNote,
+                      }),
+                    }, '编辑用途'))))))))),
+
           parsedPorts.unrestricted
             ? h('div', { className: 'fd-alert fd-alert-ok', style: { marginBottom: 0 } },
               `当前服务端未限制 allowPorts（所有未被系统占用的端口均可用于映射）；当前已占用 ${usedPorts.length} 个端口。`)
@@ -817,6 +1139,7 @@ window.__ModuleLoader__.load({
                 ['all', `全部 (${portRows.length})`],
                 ['used', `已占用 (${portRows.filter(r => r.status === 'used').length})`],
                 ['free', `空闲 (${portRows.filter(r => r.status === 'free').length})`],
+                ...(secretRowCount ? [['secret', `隐身隧道 (${secretRowCount})`]] : []),
               ].map(([id, label]) => h('button', {
                 key: id,
                 type: 'button',
@@ -827,7 +1150,7 @@ window.__ModuleLoader__.load({
               h('input', {
                 className: 'fd-input fd-port-search',
                 type: 'search',
-                placeholder: '搜索端口或隧道名…',
+                placeholder: '搜索端口、隧道、主机或用途…',
                 value: portQuery,
                 onChange: e => setPortQuery(e.target.value),
               }),
@@ -835,22 +1158,32 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 className: 'fd-btn fd-btn-xs',
                 onClick: () => copyText(allowPortsRaw, notify),
-              }, h(Icon, { name: 'copy', size: 12 }), '复制全部') : null)),
+              }, h(Icon, { name: 'copy', size: 12 }), '复制允许端口') : null)),
           h('div', { className: 'fd-table-wrap fd-port-table-wrap' },
             h('table', { className: 'fd-table' },
-              h('thead', null, h('tr', null, ['端口 / 端口段', '状态', '占用隧道', '操作'].map(c => h('th', { key: c }, c)))),
+              h('thead', null, h('tr', null, ['端口 / 端口段', '状态', '占用隧道 / 来源主机', '端口用途', '操作'].map(c => h('th', { key: c }, c)))),
               h('tbody', null, filteredPortRows.length ? filteredPortRows.map(row => h('tr', { key: row.key },
                 h('td', { className: 'fd-mono fd-strong' },
-                  row.label,
-                  row.kind === 'range' ? h('span', { className: 'fd-muted fd-xs', style: { marginLeft: '6px', fontWeight: 400 } }, `(${row.count.toLocaleString()} 个)`) : null,
-                  row.extra ? h('span', { className: 'fd-badge fd-badge-warn', style: { marginLeft: '6px' } }, '范围外') : null),
+                  row.kind === 'secret'
+                    ? h('div', { className: 'fd-row', style: { gap: '6px' } },
+                      h('span', { className: 'fd-badge fd-badge-purple' }, row.proto),
+                      h('span', { className: 'fd-xs' }, row.label))
+                    : [
+                      row.label,
+                      row.kind === 'range' ? h('span', { key: 'cnt', className: 'fd-muted fd-xs', style: { marginLeft: '6px', fontWeight: 400 } }, `(${row.count.toLocaleString()} 个)`) : null,
+                      row.extra ? h('span', { key: 'ext', className: 'fd-badge fd-badge-warn', style: { marginLeft: '6px' } }, '范围外') : null,
+                    ]),
                 h('td', null,
                   row.kind === 'range'
                     ? h('span', { className: `fd-badge ${row.usedEntries.length ? 'fd-badge-info' : 'fd-badge-subtle'}` },
                       row.usedEntries.length ? `已用 ${row.usedEntries.length} / ${row.count.toLocaleString()}` : '全部空闲')
-                    : h('span', { className: `fd-badge ${row.status === 'used' ? 'fd-badge-ok' : 'fd-badge-subtle'}` },
-                      h('span', { className: `fd-dot-sm ${row.status === 'used' ? 'is-ok' : 'is-subtle'}` }),
-                      row.status === 'used' ? '已占用' : '空闲')),
+                    : row.kind === 'secret'
+                      ? h('span', { className: `fd-badge ${row.online ? 'fd-badge-ok' : 'fd-badge-subtle'}` },
+                        h('span', { className: `fd-dot-sm ${row.online ? 'is-ok' : 'is-subtle'}` }),
+                        row.online ? '隐身在线' : '离线')
+                      : h('span', { className: `fd-badge ${row.status === 'used' ? 'fd-badge-ok' : 'fd-badge-subtle'}` },
+                        h('span', { className: `fd-dot-sm ${row.status === 'used' ? 'is-ok' : 'is-subtle'}` }),
+                        row.status === 'used' ? '已占用' : '空闲')),
                 h('td', { className: 'fd-mono fd-xs' },
                   row.kind === 'range'
                     ? (row.usedEntries.length
@@ -858,15 +1191,25 @@ window.__ModuleLoader__.load({
                         row.usedEntries.slice(0, 6).map(u => h('span', { key: u.portStr, className: 'fd-port-chip fd-mono' }, `:${u.portStr} ${u.name}`)),
                         row.usedEntries.length > 6 ? h('span', { className: 'fd-port-chip is-more' }, `+${row.usedEntries.length - 6}`) : null)
                       : h('span', { className: 'fd-muted' }, '-'))
-                    : (row.usedBy || h('span', { className: 'fd-muted' }, '-'))),
+                    : (row.usedBy
+                      ? h('div', null,
+                        h('div', { className: 'fd-strong' }, row.usedBy),
+                        row.clientHost ? h('div', { className: 'fd-muted' }, row.clientHost) : null)
+                      : h('span', { className: 'fd-muted' }, '-'))),
+                h('td', null,
+                  h('div', { className: 'fd-xs' }, row.purpose || '-'),
+                  row.isCustom ? h('span', { className: 'fd-badge fd-badge-info', style: { marginTop: '3px' } }, '自定义') : null),
                 h('td', null, h('div', { className: 'fd-actions' },
                   row.kind === 'port'
                     ? [
                       h('button', { key: 'addr', type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', onClick: () => copyText(`${node.host}:${row.copyPort}`, notify) }, '复制地址'),
-                      h('button', { key: 'port', type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', onClick: () => copyText(row.copyPort, notify) }, '复制端口'),
+                      h('button', { key: 'note', type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', onClick: () => openPortNoteEditor({ key: row.noteKey, title: `编辑端口 ${row.label} 用途`, autoPurpose: row.autoPurpose, currentNote: row.customNote }) }, '编辑用途'),
                     ]
-                    : h('button', { type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', onClick: () => copyText(row.copyPort, notify) }, '复制范围')))))
-                : h('tr', null, h('td', { colSpan: 4, className: 'fd-muted fd-center' },
+                    : [
+                      h('button', { key: 'copy', type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', onClick: () => copyText(row.copyPort, notify) }, row.kind === 'secret' ? '复制隧道名' : '复制范围'),
+                      h('button', { key: 'note', type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', onClick: () => openPortNoteEditor({ key: row.noteKey, title: `编辑 ${row.kind === 'secret' ? row.usedBy : row.label} 用途`, autoPurpose: row.autoPurpose, currentNote: row.customNote }) }, '编辑用途'),
+                    ]))))
+                : h('tr', null, h('td', { colSpan: 5, className: 'fd-muted fd-center' },
                   normalizedPortQuery || portFilter !== 'all' ? '没有匹配的端口记录' : '暂无端口记录')))))) : null,
 
         tab === 'clients' ? h('div', { className: 'fd-table-wrap' },
@@ -980,7 +1323,41 @@ window.__ModuleLoader__.load({
             h('label', { className: 'fd-field' },
               h('span', { className: 'fd-label' }, '新密码（至少 6 位）'),
               h('input', { className: 'fd-input', type: 'password', required: true, minLength: 6, value: newPass, onChange: e => setNewPass(e.target.value) })),
-            h('button', { type: 'submit', className: 'fd-btn fd-btn-primary fd-btn-xs', style: { marginTop: '4px' } }, '更新密码'))) : null);
+            h('button', { type: 'submit', className: 'fd-btn fd-btn-primary fd-btn-xs', style: { marginTop: '4px' } }, '更新密码'))) : null,
+
+        noteModal ? h(Modal, {
+          title: noteModal.title || '编辑端口用途',
+          subtitle: noteModal.autoPurpose ? `自动识别：${noteModal.autoPurpose}` : '保存后持久化至本机 ~/.frpdeck/port-notes.json',
+          onClose: () => { if (!noteSaving) setNoteModal(null); },
+        },
+        h('form', { className: 'fd-stack', onSubmit: e => handleSavePortNote(e, false) },
+          h('label', { className: 'fd-field' },
+            h('span', { className: 'fd-label' }, '端口用途说明（留空保存将恢复自动识别）'),
+            h('input', {
+              className: 'fd-input',
+              maxLength: 240,
+              placeholder: noteModal.autoPurpose || '例如：B860M Orca 远程接入 (→ 6768)',
+              value: noteModal.value,
+              onChange: e => setNoteModal(prev => (prev ? { ...prev, value: e.target.value } : null)),
+            })),
+          h('div', { className: 'fd-actions', style: { justifyContent: 'flex-end' } },
+            noteModal.value ? h('button', {
+              type: 'button',
+              className: 'fd-btn fd-btn-ghost fd-btn-xs',
+              disabled: noteSaving,
+              onClick: () => handleSavePortNote(null, true),
+            }, '恢复自动识别') : null,
+            h('button', {
+              type: 'button',
+              className: 'fd-btn fd-btn-xs',
+              disabled: noteSaving,
+              onClick: () => setNoteModal(null),
+            }, '取消'),
+            h('button', {
+              type: 'submit',
+              className: 'fd-btn fd-btn-primary fd-btn-xs',
+              disabled: noteSaving,
+            }, noteSaving ? '保存中…' : '保存用途')))) : null);
     }
 
     // ---------- Optional Decoupled @wgq/dsh-auth Pickers ----------
@@ -1779,6 +2156,251 @@ window.__ModuleLoader__.load({
               h('input', { className: 'fd-input', placeholder: '如：https://gh-proxy.com/', value: mirror, onChange: e => setMirror(e.target.value) })))));
     }
 
+    // ---------- STCP Rescue Channel Tab ----------
+    function formatRemaining(sec) {
+      if (sec === null || sec === undefined) return '手动关闭';
+      if (sec <= 0) return '即将自动关闭';
+      const mins = Math.ceil(sec / 60);
+      if (mins < 60) return `剩余 ${mins} 分钟自动关闭`;
+      const hrs = Math.floor(mins / 60);
+      const rem = mins % 60;
+      return `剩余 ${hrs}h ${rem}m 自动关闭`;
+    }
+
+    function RescueTab({ store, onOpenProfileModal, onOpenImportModal, onOpenViewer, notify }) {
+      const rescue = store.rescue;
+      const meta = store.meta || {};
+      const profiles = rescue?.profiles || [];
+      const activeSessions = rescue?.activeSessions || [];
+      const shard = rescue?.shardChannel || meta.rescueShard || {};
+      const syncMeta = rescue?.syncMeta || {};
+      const [busyId, setBusyId] = useState('');
+      const [syncBusy, setSyncBusy] = useState(false);
+      const [syncConflict, setSyncConflict] = useState(false);
+
+      useEffect(() => {
+        if (!rescue) refreshRescue();
+      }, []);
+
+      async function handleSync(mode) {
+        setSyncBusy(true);
+        try {
+          const res = await apiFetch(`${BASE}/rescue/sync`, { method: 'POST', body: { mode } });
+          setSyncConflict(false);
+          shared.rescue = res;
+          emitStore();
+          const labelMap = {
+            push: '已加密推送到 GitHub 私有仓库',
+            'force-push': '已强制加密推送至云端',
+            pull: '已从云端拉取解密',
+            'force-pull': '已用云端密文覆盖本地',
+            merge: '已完成双向智能合并并加密推送',
+            'up-to-date': '云端与本地已是最新一致',
+            noop: '云端尚无应急通道分片记录',
+          };
+          notify(labelMap[res?.sync?.direction] || '应急通道同步完成', 'ok');
+        } catch (err) {
+          if (err.code === 'AUTH_GITHUB_CONFLICT') setSyncConflict(true);
+          notify(err.message, 'err');
+        } finally {
+          setSyncBusy(false);
+        }
+      }
+
+      async function handleStart(p) {
+        if (!meta.ready) {
+          notify('请先启动本机独立 frpdeck 后台服务，再一键拉起临时 STCP 访问器', 'err');
+          return;
+        }
+        setBusyId(`start:${p.id}`);
+        try {
+          const res = await apiFetch(`${BASE}/rescue/profiles/${encodeURIComponent(p.id)}/start`, {
+            method: 'POST',
+            body: {},
+          });
+          await refreshRescue();
+          const sess = res?.session;
+          if (sess?.sshCommand) {
+            notify(
+              sess.sshBanner
+                ? `应急通道已就绪 (127.0.0.1:${sess.bindPort} · ${sess.sshBanner})`
+                : `临时 STCP 访问器已启动 (127.0.0.1:${sess.bindPort})`,
+              'ok',
+            );
+          }
+        } catch (err) {
+          notify(err.message, 'err');
+        } finally {
+          setBusyId('');
+        }
+      }
+
+      async function handleStop(p) {
+        setBusyId(`stop:${p.id}`);
+        try {
+          await apiFetch(`${BASE}/rescue/profiles/${encodeURIComponent(p.id)}/stop`, { method: 'POST' });
+          await refreshRescue();
+          notify(`已关闭「${p.name}」的临时 STCP 访问器并清理本地密钥缓存`, 'ok');
+        } catch (err) {
+          notify(err.message, 'err');
+        } finally {
+          setBusyId('');
+        }
+      }
+
+      async function handleDelete(p) {
+        if (!window.confirm(`确认删除应急通道「${p.name}」？若已开启云端同步，也会同步移除云端记录。`)) return;
+        setBusyId(`del:${p.id}`);
+        try {
+          const res = await apiFetch(`${BASE}/rescue/profiles/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+          await refreshRescue();
+          notify(
+            res?.sync?.attempted && res?.sync?.ok
+              ? `已删除「${p.name}」并同步云端`
+              : `已删除「${p.name}」`,
+            'ok',
+          );
+        } catch (err) {
+          notify(err.message, 'err');
+        } finally {
+          setBusyId('');
+        }
+      }
+
+      async function handleExportToml(p) {
+        const ok = window.confirm(
+          `安全提醒：导出的离线 frpc.toml 包含明文 auth.token 与 secretKey，仅用于无 DSH 环境的极端离线救火，保存后请务必设为 0600 并在用完后删除。\n\n确认导出「${p.name}」的离线 Visitor 配置？`,
+        );
+        if (!ok) return;
+        setBusyId(`exp:${p.id}`);
+        try {
+          const res = await apiFetch(`${BASE}/rescue/profiles/${encodeURIComponent(p.id)}/export-toml`, {
+            method: 'POST',
+            body: { confirmExport: true },
+          });
+          const guide = [
+            res.toml,
+            '# ---- 使用方式（在外部救火机上）----',
+            '# 1) 将上方内容保存为 rescue-visitor.toml 并执行 chmod 600 rescue-visitor.toml',
+            '# 2) 运行: frpc -c rescue-visitor.toml',
+            `# 3) 另开终端执行: ${res.sshCommand}`,
+          ].join('\n');
+          onOpenViewer(`离线应急 Visitor 配置 · ${p.name}`, guide);
+        } catch (err) {
+          notify(err.message, 'err');
+        } finally {
+          setBusyId('');
+        }
+      }
+
+      return h('div', { className: 'fd-stack' },
+        // Encrypted cloud shard banner
+        h('div', { className: `fd-alert ${shard.ready ? 'fd-alert-ok' : 'fd-alert-warn'}`, style: { marginBottom: 0 } },
+          h('div', { className: 'fd-toolbar' },
+            h('div', { style: { minWidth: 0 } },
+              h('div', { className: 'fd-row' },
+                h(Icon, { name: 'shield', size: 15 }),
+                h('strong', null, shard.ready
+                  ? `已接入 wgq-auth 加密云分片 (${shard.filePath || 'dsh-frp-rescue.enc.json'})`
+                  : '尚未接入 wgq-auth GitHub 私有仓库加密同步（当前仅本地 AES-256-GCM 加密保存）'),
+                shard.ready ? h('span', { className: 'fd-badge fd-badge-ok' }, 'Private 私库强加密') : null),
+              h('div', { className: 'fd-muted fd-xs', style: { marginTop: '4px' } },
+                shard.ready
+                  ? `${shard.repoUrl || ''} (${shard.branch || 'main'}) · 本地 rev ${rescue?.localRevision ?? 0}${syncMeta.lastSyncAt ? ` · 最近同步：${formatTime(syncMeta.lastSyncAt)}` : ' · 尚未同步'}`
+                  : '请先在侧边栏「凭据中心 (@wgq/dsh-auth)」完成 GitHub 私有仓库配置，即可跨设备加密同步应急通道密钥，避免把备用钥匙锁在故障机里。'),
+              syncMeta.lastSyncError ? h('div', { className: 'fd-mono fd-xs', style: { marginTop: '4px' } }, `上次同步异常：${syncMeta.lastSyncError}`) : null),
+            h('div', { className: 'fd-actions' },
+              shard.ready ? [
+                h('button', { key: 'sync', type: 'button', className: 'fd-btn fd-btn-primary fd-btn-xs', disabled: syncBusy, onClick: () => handleSync('sync') },
+                  h(Icon, { name: 'refresh', size: 12, className: syncBusy ? 'fd-spin' : '' }),
+                  syncBusy ? '同步中…' : '双向同步'),
+                h('button', { key: 'pull', type: 'button', className: 'fd-btn fd-btn-xs', disabled: syncBusy, onClick: () => handleSync('pull') }, '拉取云端'),
+                h('button', { key: 'push', type: 'button', className: 'fd-btn fd-btn-xs', disabled: syncBusy, onClick: () => handleSync('push') }, '推送云端'),
+              ] : null))),
+
+        syncConflict ? h('div', { className: 'fd-alert fd-alert-err', style: { marginBottom: 0 } },
+          h('div', { className: 'fd-toolbar' },
+            h('span', null, h('strong', null, '检测到云端应急通道分片并发更新（SHA 冲突）：'), '推荐执行双向智能合并。'),
+            h('div', { className: 'fd-actions' },
+              h('button', { type: 'button', className: 'fd-btn fd-btn-primary fd-btn-xs', disabled: syncBusy, onClick: () => handleSync('sync') }, '智能合并'),
+              h('button', { type: 'button', className: 'fd-btn fd-btn-xs', disabled: syncBusy, onClick: () => handleSync('force-pull') }, '云端覆盖本地'),
+              h('button', { type: 'button', className: 'fd-btn fd-btn-danger fd-btn-xs', disabled: syncBusy, onClick: () => handleSync('force-push') }, '本地覆盖云端')))) : null,
+
+        // Active sessions highlight
+        activeSessions.length > 0 ? h('div', { className: 'fd-card' },
+          h('div', { className: 'fd-card-head' },
+            h('div', { className: 'fd-row' },
+              h('span', { className: 'fd-dot is-ok is-pulse' }),
+              h('strong', null, `正在运行的临时 STCP 应急访问 (${activeSessions.length})`)),
+            h('span', { className: 'fd-badge fd-badge-ok' }, '用完自动销毁密钥')),
+          h('div', { className: 'fd-stack', style: { gap: '10px' } },
+            activeSessions.map(s => h('div', { key: s.profileId, className: 'fd-subcard' },
+              h('div', { className: 'fd-toolbar' },
+                h('div', { className: 'fd-row' },
+                  h('strong', null, s.profileName),
+                  h('span', { className: 'fd-badge fd-badge-info fd-mono' }, `${s.bindAddr}:${s.bindPort}`),
+                  h('span', { className: `fd-badge ${s.sshBanner ? 'fd-badge-ok' : (s.portListening ? 'fd-badge-info' : 'fd-badge-warn')}` },
+                    s.sshBanner ? `SSH 已响应` : (s.portListening ? '本地端口已监听' : '连接建立中')),
+                  h('span', { className: 'fd-badge fd-badge-subtle' }, formatRemaining(s.remainingSeconds))),
+                h('div', { className: 'fd-actions' },
+                  h('button', { type: 'button', className: 'fd-btn fd-btn-primary fd-btn-xs', onClick: () => copyText(s.sshCommand, notify) },
+                    h(Icon, { name: 'copy', size: 12 }), '复制 SSH 命令'),
+                  h('button', {
+                    type: 'button',
+                    className: 'fd-btn fd-btn-danger fd-btn-xs',
+                    disabled: busyId === `stop:${s.profileId}`,
+                    onClick: () => handleStop({ id: s.profileId, name: s.profileName }),
+                  }, h(Icon, { name: 'stop', size: 11 }), busyId === `stop:${s.profileId}` ? '关闭中…' : '立即关闭'))),
+              h('div', { className: 'fd-mono fd-xs', style: { marginTop: '8px', wordBreak: 'break-all' } }, s.sshCommand),
+              s.sshBanner ? h('div', { className: 'fd-muted fd-mono fd-xs', style: { marginTop: '4px' } }, `Banner: ${s.sshBanner}`) : null)))) : null,
+
+        // Action toolbar
+        h('div', { className: 'fd-toolbar' },
+          h('span', { className: 'fd-muted fd-xs' }, '明文密钥仅在 Host 侧加密存储与注入，永不返回浏览器或暴露给 Agent'),
+          h('div', { className: 'fd-actions' },
+            h('button', { type: 'button', className: 'fd-btn fd-btn-xs', onClick: onOpenImportModal }, h(Icon, { name: 'upload', size: 12 }), '导入 frpc.toml / 客户端'),
+            h('button', { type: 'button', className: 'fd-btn fd-btn-primary fd-btn-xs', onClick: () => onOpenProfileModal(null) }, h(Icon, { name: 'plus', size: 12 }), '新增应急通道'))),
+
+        // Profiles list
+        profiles.length === 0
+          ? h('div', { className: 'fd-empty' },
+            h('div', { className: 'fd-empty-icon' }, h(Icon, { name: 'shield', size: 22 })),
+            h('div', { className: 'fd-strong' }, '还没有登记 STCP 应急通道'),
+            h('div', { className: 'fd-muted fd-xs', style: { marginTop: '4px' } }, '可点击上方「导入 frpc.toml / 客户端」直接把本机 /etc/frpc/frpc.toml 中的 STCP 通道加密同步到 wgq-auth，或在其他电脑点击「双向同步」拉取。'))
+          : profiles.map(p => {
+            const active = p.activeSession;
+            return h('div', { key: p.id, className: 'fd-card' },
+              h('div', { className: 'fd-card-head' },
+                h('div', { style: { minWidth: 0 } },
+                  h('div', { className: 'fd-row' },
+                    h('span', { className: `fd-dot ${active ? 'is-ok is-pulse' : 'is-subtle'}` }),
+                    h('strong', { style: { fontSize: '14px' } }, p.name),
+                    h('span', { className: 'fd-badge fd-badge-purple fd-mono' }, `STCP · ${p.serverName}`),
+                    p.tlsEnable ? h('span', { className: 'fd-badge fd-badge-info' }, 'TLS') : null,
+                    active ? h('span', { className: 'fd-badge fd-badge-ok fd-mono' }, `运行中 :${active.bindPort}`) : null),
+                  h('div', { className: 'fd-muted fd-mono fd-xs', style: { marginTop: '4px' } },
+                    `中继 ${p.serverAddr}:${p.serverPort} → 目标 ${p.sshUser}@${p.targetHostname || p.serverName}:${p.sshPort} · 默认本地端口 :${p.defaultBindPort || '自动'} · ${p.ttlMinutes > 0 ? `${p.ttlMinutes}分钟自动关闭` : '手动关闭'}`),
+                  h('div', { className: 'fd-row', style: { marginTop: '6px' } },
+                    p.hasSecretKey ? h('span', { className: 'fd-badge fd-badge-subtle fd-mono' }, `secretKey: ${p.secretKeyHint}`) : null,
+                    p.hasAuthToken ? h('span', { className: 'fd-badge fd-badge-subtle fd-mono' }, `token: ${p.authTokenHint}`) : null,
+                    p.note ? h('span', { className: 'fd-muted fd-xs' }, p.note) : null)),
+                h('div', { className: 'fd-actions' },
+                  active
+                    ? [
+                      h('button', { key: 'cp', type: 'button', className: 'fd-btn fd-btn-xs', onClick: () => copyText(active.sshCommand, notify) }, h(Icon, { name: 'copy', size: 12 }), '复制 SSH'),
+                      h('button', { key: 'st', type: 'button', className: 'fd-btn fd-btn-danger fd-btn-xs', disabled: busyId === `stop:${p.id}`, onClick: () => handleStop(p) }, h(Icon, { name: 'stop', size: 11 }), busyId === `stop:${p.id}` ? '关闭中…' : '关闭'),
+                    ]
+                    : h('button', { type: 'button', className: 'fd-btn fd-btn-primary fd-btn-xs', disabled: busyId === `start:${p.id}`, onClick: () => handleStart(p) }, h(Icon, { name: 'play', size: 11 }), busyId === `start:${p.id}` ? '开启中…' : '一键开启应急访问'),
+                  h('button', { type: 'button', className: 'fd-btn fd-btn-xs', disabled: busyId === `exp:${p.id}`, onClick: () => handleExportToml(p) }, '离线 TOML'),
+                  h('button', { type: 'button', className: 'fd-btn fd-btn-xs', onClick: () => onOpenProfileModal(p) }, '编辑'),
+                  h('button', { type: 'button', className: 'fd-btn fd-btn-ghost fd-btn-xs', disabled: busyId === `del:${p.id}`, onClick: () => handleDelete(p) }, '删除'))));
+          }),
+
+        h('div', { className: 'fd-subcard fd-xs fd-muted' },
+          h('strong', null, '故障域提示：'),
+          '被控端（主力机）的 STCP 入口请保持由系统级 systemd（如 /etc/frpc/frpc.toml 或 deploy-local --mode system）独立常驻，不要挂在用户态 DSH 上；在外部救火机上再通过本页按需一键启动临时 STCP Visitor，用完自动关闭销毁。'));
+    }
+
     // ---------- Main Plugin Detail Console (plugins.bundle.config) ----------
     function FrpdeckBundleConsole() {
       const store = useSharedStore();
@@ -1819,6 +2441,8 @@ window.__ModuleLoader__.load({
       const runningClients = store.clients.filter(c => c.builtin?.running).length;
       const loggedInNodes = store.nodes.filter(n => !n.hubEnabled || n.hubLoggedIn).length;
       const totalProxies = store.clients.reduce((acc, c) => acc + (c.proxies ? c.proxies.length : 0), 0);
+      const rescueProfilesCount = (store.rescue?.profiles || []).length;
+      const rescueActiveCount = (store.rescue?.activeSessions || []).length;
 
       function openHubLogin(prefill = {}) { setModal({ type: 'hub-login', prefill }); }
       function openSSHReg(prefill = {}) { setModal({ type: 'ssh-reg', prefill }); }
@@ -1940,6 +2564,7 @@ window.__ModuleLoader__.load({
               { id: 'nodes', icon: 'server', label: '服务端节点', count: store.nodes.length },
               { id: 'deploy', icon: 'rocket', label: '部署 / 恢复', count: null },
               { id: 'clients', icon: 'tunnel', label: '客户端穿透', count: store.clients.length },
+              { id: 'rescue', icon: 'shield', label: '应急通道', count: rescueActiveCount > 0 ? `${rescueActiveCount}开` : rescueProfilesCount },
               { id: 'backups', icon: 'sliders', label: '备份与设置', count: store.backups.length },
             ].map(t => h('button', {
               key: t.id,
@@ -2020,6 +2645,8 @@ window.__ModuleLoader__.load({
 
           selectedNode ? h(NodeDetailPanel, {
             node: selectedNode,
+            meta: store.meta,
+            portNotes: store.portNotes,
             onClose: () => setSelectedNodeId(null),
             onRefreshNodes: refreshAll,
             onOpenHubLogin: openHubLogin,
@@ -2047,6 +2674,14 @@ window.__ModuleLoader__.load({
           onOpenAddProxy: cid => setModal({ type: 'add-proxy', clientId: cid }),
           onOpenAddVisitor: cid => setModal({ type: 'add-visitor', clientId: cid }),
           onOpenLocalDeploy: client => setModal({ type: 'local-deploy', client }),
+          onOpenViewer: openViewer,
+          notify,
+        }) : null,
+
+        mainTab === 'rescue' ? h(RescueTab, {
+          store,
+          onOpenProfileModal: profile => setModal({ type: 'rescue-profile', profile }),
+          onOpenImportModal: () => setModal({ type: 'rescue-import' }),
           onOpenViewer: openViewer,
           notify,
         }) : null,
@@ -2137,6 +2772,35 @@ window.__ModuleLoader__.load({
           client: modal.client,
           onClose: () => setModal(null),
           onDone: () => { setModal(null); refreshAll(); },
+          notify,
+        }) : null,
+
+        modal?.type === 'rescue-profile' ? h(RescueProfileModal, {
+          profile: modal.profile || null,
+          localHostname: store.rescue?.localHostname || '',
+          localUser: store.rescue?.localUser || 'root',
+          onClose: () => setModal(null),
+          onSaved: async res => {
+            setModal(null);
+            await refreshRescue();
+            const synced = res?.sync?.attempted && res?.sync?.ok;
+            notify(synced ? '应急通道已保存并加密同步到 wgq-auth' : '应急通道已加密保存至本机', 'ok');
+          },
+          notify,
+        }) : null,
+
+        modal?.type === 'rescue-import' ? h(RescueImportModal, {
+          clients: store.clients || [],
+          localHostname: store.rescue?.localHostname || '',
+          localUser: store.rescue?.localUser || 'root',
+          onClose: () => setModal(null),
+          onImported: async res => {
+            setModal(null);
+            await refreshRescue();
+            const n = (res?.imported || []).length;
+            const synced = res?.sync?.attempted && res?.sync?.ok;
+            notify(synced ? `已导入 ${n} 条 STCP 应急通道并同步云端` : `已加密导入 ${n} 条 STCP 应急通道`, 'ok');
+          },
           notify,
         }) : null,
 
@@ -2638,6 +3302,208 @@ window.__ModuleLoader__.load({
             h('div', { className: 'fd-modal-foot' },
               h('a', { className: 'fd-btn', href: `${API}/clients/${encodeURIComponent(client.id)}/install.sh`, download: true }, '下载跨机 install-frpc.sh'),
               h('button', { type: 'submit', className: 'fd-btn fd-btn-primary', disabled: busy }, busy ? '部署中…' : '一键部署本机服务'))));
+    }
+
+    function RescueProfileModal({ profile, localHostname, localUser, onClose, onSaved, notify }) {
+      const isEdit = Boolean(profile?.id);
+      const [name, setName] = useState(profile?.name || '');
+      const [targetHostname, setTargetHostname] = useState(profile?.targetHostname || (isEdit ? '' : localHostname));
+      const [sshUser, setSshUser] = useState(profile?.sshUser || (isEdit ? 'root' : localUser));
+      const [sshPort, setSshPort] = useState(String(profile?.sshPort || 22));
+      const [serverAddr, setServerAddr] = useState(profile?.serverAddr || '');
+      const [serverPort, setServerPort] = useState(String(profile?.serverPort || 7000));
+      const [serverName, setServerName] = useState(profile?.serverName || 'wgq-ssh');
+      const [authToken, setAuthToken] = useState('');
+      const [secretKey, setSecretKey] = useState('');
+      const [tlsEnable, setTlsEnable] = useState(Boolean(profile?.tlsEnable));
+      const [defaultBindPort, setDefaultBindPort] = useState(String(profile?.defaultBindPort ?? 22080));
+      const [ttlMinutes, setTtlMinutes] = useState(String(profile?.ttlMinutes ?? 30));
+      const [note, setNote] = useState(profile?.note || '');
+      const [busy, setBusy] = useState(false);
+
+      async function genKey() {
+        try {
+          const res = await apiFetch(`${BASE}/rescue/generate-key`, { method: 'POST' });
+          if (res?.secretKey) setSecretKey(res.secretKey);
+        } catch (err) {
+          notify(err.message, 'err');
+        }
+      }
+
+      async function submit(e) {
+        e.preventDefault();
+        setBusy(true);
+        try {
+          const body = {
+            name: name.trim(),
+            targetHostname: targetHostname.trim(),
+            sshUser: sshUser.trim() || 'root',
+            sshPort: Number(sshPort) || 22,
+            serverAddr: serverAddr.trim(),
+            serverPort: Number(serverPort) || 7000,
+            serverName: serverName.trim(),
+            tlsEnable,
+            defaultBindPort: defaultBindPort === '' ? 0 : Number(defaultBindPort),
+            ttlMinutes: Number(ttlMinutes),
+            note: note.trim(),
+          };
+          if (authToken.trim()) body.authToken = authToken.trim();
+          if (secretKey.trim()) body.secretKey = secretKey.trim();
+
+          const res = isEdit
+            ? await apiFetch(`${BASE}/rescue/profiles/${encodeURIComponent(profile.id)}`, { method: 'PATCH', body })
+            : await apiFetch(`${BASE}/rescue/profiles`, { method: 'POST', body });
+          onSaved(res);
+        } catch (err) {
+          notify(err.message, 'err');
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      return h(Modal, {
+        title: isEdit ? `编辑应急通道 · ${profile.name}` : '新增 STCP 应急通道',
+        subtitle: '保存后本地 AES-256-GCM 封装并自动推送到 wgq-auth 私有仓库分片',
+        wide: true,
+        onClose,
+      },
+      h('form', { onSubmit: submit },
+        h('div', { className: 'fd-grid-2' },
+          h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '通道名称'), h('input', { className: 'fd-input', placeholder: '如：主力机 B860M SSH 应急口', value: name, onChange: e => setName(e.target.value) })),
+          h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '目标主机标识 (HostKeyAlias)'), h('input', { className: 'fd-input fd-mono', placeholder: 'wuguoqiang-B860M', value: targetHostname, onChange: e => setTargetHostname(e.target.value) })),
+          h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '目标 SSH 用户名'), h('input', { className: 'fd-input fd-mono', value: sshUser, onChange: e => setSshUser(e.target.value) })),
+          h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '目标 SSH 端口'), h('input', { className: 'fd-input fd-mono', type: 'number', value: sshPort, onChange: e => setSshPort(e.target.value) })),
+          h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'FRP 服务端地址 *'), h('input', { className: 'fd-input fd-mono', required: true, placeholder: '203.0.113.10', value: serverAddr, onChange: e => setServerAddr(e.target.value) })),
+          h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'FRP 服务端端口'), h('input', { className: 'fd-input fd-mono', type: 'number', value: serverPort, onChange: e => setServerPort(e.target.value) })),
+          h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, 'STCP 隧道名 (serverName) *'), h('input', { className: 'fd-input fd-mono', required: true, placeholder: 'wgq-ssh', value: serverName, onChange: e => setServerName(e.target.value) })),
+          h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, isEdit && profile.hasAuthToken ? `frps auth.token（已存 ${profile.authTokenHint}，留空不变）` : 'frps auth.token'), h('input', { className: 'fd-input fd-mono', type: 'password', autoComplete: 'off', placeholder: isEdit && profile.hasAuthToken ? '留空保持原 Token' : '与 frps.toml 中 auth.token 一致', value: authToken, onChange: e => setAuthToken(e.target.value) })),
+          h('label', { className: 'fd-field' },
+            h('span', { className: 'fd-label' }, isEdit && profile.hasSecretKey ? `STCP secretKey（已存 ${profile.secretKeyHint}，留空不变）` : 'STCP secretKey *'),
+            h('div', { className: 'fd-row', style: { flexWrap: 'nowrap' } },
+              h('input', { className: 'fd-input fd-mono', type: 'password', autoComplete: 'off', required: !isEdit, placeholder: isEdit ? '留空保持原密钥' : '粘贴或点击右侧生成', value: secretKey, onChange: e => setSecretKey(e.target.value) }),
+              h('button', { type: 'button', className: 'fd-btn fd-btn-xs', onClick: genKey }, '生成'))),
+          h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '默认本地监听端口（0 为自动分配）'), h('input', { className: 'fd-input fd-mono', type: 'number', min: 0, max: 65535, value: defaultBindPort, onChange: e => setDefaultBindPort(e.target.value) })),
+          h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '开启后自动关闭租期'),
+            h('select', { className: 'fd-select', value: ttlMinutes, onChange: e => setTtlMinutes(e.target.value) },
+              h('option', { value: '15' }, '15 分钟后自动关闭'),
+              h('option', { value: '30' }, '30 分钟后自动关闭（推荐）'),
+              h('option', { value: '60' }, '60 分钟后自动关闭'),
+              h('option', { value: '180' }, '3 小时后自动关闭'),
+              h('option', { value: '0' }, '不自动关闭（仅手动关闭）'))),
+          h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '备注'), h('input', { className: 'fd-input', placeholder: '如：EasyTier 断联备用', value: note, onChange: e => setNote(e.target.value) }))),
+        h('div', { className: 'fd-row', style: { marginTop: '10px' } },
+          h('label', { className: 'fd-check' }, h('input', { type: 'checkbox', checked: tlsEnable, onChange: e => setTlsEnable(e.target.checked) }), '启用 TLS 连接 frps')),
+        h('div', { className: 'fd-modal-foot' },
+          h('button', { type: 'button', className: 'fd-btn fd-btn-ghost', onClick: onClose }, '取消'),
+          h('button', { type: 'submit', className: 'fd-btn fd-btn-primary', disabled: busy }, busy ? '保存中…' : '保存并加密同步'))));
+    }
+
+    function RescueImportModal({ clients, localHostname, localUser, onClose, onImported, notify }) {
+      const [mode, setMode] = useState('file'); // 'file' | 'paste' | 'client'
+      const [filePath, setFilePath] = useState('/etc/frpc/frpc.toml');
+      const [sudoPassword, setSudoPassword] = useState('');
+      const [tomlText, setTomlText] = useState('');
+      const [clientId, setClientId] = useState((clients[0] && clients[0].id) || '');
+      const [targetHostname, setTargetHostname] = useState(localHostname || '');
+      const [sshUser, setSshUser] = useState(localUser || 'root');
+      const [preview, setPreview] = useState(null);
+      const [selectedNames, setSelectedNames] = useState([]);
+      const [busy, setBusy] = useState(false);
+
+      async function handlePreview() {
+        setBusy(true);
+        try {
+          const body = mode === 'file'
+            ? { filePath: filePath.trim(), sudoPassword, targetHostname: targetHostname.trim(), sshUser: sshUser.trim(), dryRun: true }
+            : { toml: tomlText, targetHostname: targetHostname.trim(), sshUser: sshUser.trim(), dryRun: true };
+          const res = await apiFetch(`${BASE}/rescue/import-toml`, { method: 'POST', body });
+          setPreview(res);
+          setSelectedNames((res?.candidates || []).map(c => c.serverName));
+        } catch (err) {
+          notify(err.message, 'err');
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      async function handleImport() {
+        setBusy(true);
+        try {
+          let res;
+          if (mode === 'client') {
+            res = await apiFetch(`${BASE}/rescue/import-client`, {
+              method: 'POST',
+              body: { clientId, targetHostname: targetHostname.trim(), sshUser: sshUser.trim() },
+            });
+          } else {
+            const body = mode === 'file'
+              ? { filePath: filePath.trim(), sudoPassword, targetHostname: targetHostname.trim(), sshUser: sshUser.trim(), selectedNames }
+              : { toml: tomlText, targetHostname: targetHostname.trim(), sshUser: sshUser.trim(), selectedNames };
+            res = await apiFetch(`${BASE}/rescue/import-toml`, { method: 'POST', body });
+          }
+          onImported(res);
+        } catch (err) {
+          notify(err.message, 'err');
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      return h(Modal, {
+        title: '导入 STCP 应急通道',
+        subtitle: 'Host 侧直接读取解析并强加密同步到 wgq-auth，密钥明文不经过浏览器',
+        wide: true,
+        onClose,
+      },
+      h('div', { className: 'fd-subtabs', style: { marginBottom: '12px' } },
+        h('button', { type: 'button', className: `fd-subtab${mode === 'file' ? ' is-active' : ''}`, onClick: () => { setMode('file'); setPreview(null); } }, '本机 frpc.toml 文件'),
+        h('button', { type: 'button', className: `fd-subtab${mode === 'paste' ? ' is-active' : ''}`, onClick: () => { setMode('paste'); setPreview(null); } }, '粘贴 frpc.toml 内容'),
+        h('button', { type: 'button', className: `fd-subtab${mode === 'client' ? ' is-active' : ''}`, onClick: () => { setMode('client'); setPreview(null); } }, `已有客户端 (${clients.length})`)),
+
+      h('div', { className: 'fd-grid-2', style: { marginBottom: '10px' } },
+        h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '目标主机标识 (HostKeyAlias)'), h('input', { className: 'fd-input fd-mono', value: targetHostname, onChange: e => setTargetHostname(e.target.value) })),
+        h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '目标 SSH 用户名'), h('input', { className: 'fd-input fd-mono', value: sshUser, onChange: e => setSshUser(e.target.value) }))),
+
+      mode === 'file' ? h('div', { className: 'fd-grid-2' },
+        h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '本机 frpc.toml 路径'), h('input', { className: 'fd-input fd-mono', value: filePath, onChange: e => setFilePath(e.target.value) })),
+        h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '本机 Sudo 密码（若为 root 0600 文件）'), h('input', { className: 'fd-input', type: 'password', autoComplete: 'off', placeholder: '仅通过 stdin 只读提取，不落盘不入日志', value: sudoPassword, onChange: e => setSudoPassword(e.target.value) }))) : null,
+
+      mode === 'paste' ? h('label', { className: 'fd-field' },
+        h('span', { className: 'fd-label' }, '粘贴 frpc.toml 原文'),
+        h('textarea', { className: 'fd-textarea fd-mono', rows: 6, placeholder: 'serverAddr = "203.0.113.10"\n...', value: tomlText, onChange: e => setTomlText(e.target.value) })) : null,
+
+      mode === 'client' ? h('label', { className: 'fd-field' },
+        h('span', { className: 'fd-label' }, '选择本机 frpdeck 客户端'),
+        clients.length === 0
+          ? h('div', { className: 'fd-muted fd-xs' }, '当前本机没有已配置的 frpdeck 客户端。')
+          : h('select', { className: 'fd-select', value: clientId, onChange: e => setClientId(e.target.value) },
+            clients.map(c => h('option', { key: c.id, value: c.id }, `${c.name} (${c.serverAddr}:${c.serverPort} · ${(c.proxies || []).filter(p => p.type === 'stcp').length} 条 STCP)`)))) : null,
+
+      preview ? h('div', { className: 'fd-subcard', style: { marginTop: '12px' } },
+        h('div', { className: 'fd-row fd-between', style: { marginBottom: '8px' } },
+          h('strong', null, `发现 ${(preview.candidates || []).length} 条 STCP 应急隧道`),
+          h('span', { className: 'fd-badge fd-badge-info fd-mono' }, `${preview.serverAddr}:${preview.serverPort}`)),
+        h('div', { className: 'fd-stack', style: { gap: '6px' } },
+          (preview.candidates || []).map(c => h('label', { key: c.serverName, className: 'fd-check' },
+            h('input', {
+              type: 'checkbox',
+              checked: selectedNames.includes(c.serverName),
+              onChange: e => setSelectedNames(prev => (e.target.checked ? [...new Set([...prev, c.serverName])] : prev.filter(x => x !== c.serverName))),
+            }),
+            h('span', { className: 'fd-mono fd-strong' }, c.serverName),
+            h('span', { className: 'fd-muted fd-mono fd-xs' }, `→ ${c.localIP}:${c.localPort} · secretKey ${c.secretKeyHint || '缺失'}`))))) : null,
+
+      h('div', { className: 'fd-modal-foot' },
+        h('button', { type: 'button', className: 'fd-btn fd-btn-ghost', onClick: onClose }, '取消'),
+        mode !== 'client'
+          ? h('button', { type: 'button', className: 'fd-btn', disabled: busy, onClick: handlePreview }, busy ? '扫描中…' : '只读扫描预览')
+          : null,
+        h('button', {
+          type: 'button',
+          className: 'fd-btn fd-btn-primary',
+          disabled: busy || (mode === 'client' ? !clientId : (preview ? selectedNames.length === 0 : false)),
+          onClick: handleImport,
+        }, busy ? '导入中…' : '加密导入并同步')));
     }
 
     // ---------- Plugin Detail Header Slots (badge + actions) ----------

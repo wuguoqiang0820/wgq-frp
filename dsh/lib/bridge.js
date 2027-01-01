@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -15,12 +16,21 @@ import {
   mapGoOS,
 } from './bootstrap.js';
 import { FRPDECK_TOOL_CATALOG } from './tools.js';
+import {
+  RescueManager,
+  generateRescueSecretKey,
+  isRescueClientName,
+} from './rescue.js';
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const API_PREFIX = '/api/frpdeck';
 const DEFAULT_TARGET_URL = 'http://127.0.0.1:17500';
 const SYSTEMD_UNIT_NAME = 'frpdeck.service';
 const PLUGIN_CONFIG_FILE = 'dsh-plugin.json';
+const PORT_NOTES_FILE = 'port-notes.json';
+const FORBIDDEN_NOTE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_PORT_NOTE_SCOPES = 200;
+const MAX_PORT_NOTES_PER_SCOPE = 500;
 
 const AUTH_SSH_INJECT_ROUTES = new Map([
   ['/api/v1/deploy/test-ssh', 'ssh.test'],
@@ -207,6 +217,13 @@ export class FrpdeckBridge {
     this.routeDisposers = [];
     this._bootstrapPromise = null;
     this.disposed = false;
+    this.rescue = new RescueManager({
+      dataDir: this.dataDir,
+      getAuthService: () => this._resolveWgqAuth(),
+      apiJSON: (method, apiPath, body) => this.apiJSON(method, apiPath, body),
+      homeDir: options.homeDir,
+      probePortFn: options.rescueProbePortFn,
+    });
   }
 
   attachToolsController(controller) {
@@ -246,6 +263,80 @@ export class FrpdeckBridge {
       this.toolsController.sync(next.exposeAgentTools);
     }
     return next;
+  }
+
+  _portNotesPath() {
+    return path.join(this.dataDir, PORT_NOTES_FILE);
+  }
+
+  readPortNotes() {
+    const out = Object.create(null);
+    try {
+      const raw = fs.readFileSync(this._portNotesPath(), 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [scope, entries] of Object.entries(parsed)) {
+          if (!scope || FORBIDDEN_NOTE_KEYS.has(scope) || !entries || typeof entries !== 'object' || Array.isArray(entries)) {
+            continue;
+          }
+          const cleanEntries = Object.create(null);
+          for (const [k, v] of Object.entries(entries)) {
+            if (!k || FORBIDDEN_NOTE_KEYS.has(k) || typeof v !== 'string') continue;
+            const trimmed = v.trim().slice(0, 240);
+            if (trimmed) cleanEntries[k] = trimmed;
+          }
+          if (Object.keys(cleanEntries).length) {
+            out[scope] = cleanEntries;
+          }
+        }
+      }
+    } catch {}
+    return JSON.parse(JSON.stringify(out));
+  }
+
+  updatePortNote(patch = {}) {
+    const scope = String(patch?.scope || '').trim();
+    const key = String(patch?.key || '').trim();
+    const note = String(patch?.note ?? '').replace(/[\r\n\0]+/g, ' ').trim();
+    if (!scope || scope.length > 128 || /[\r\n\0]/.test(scope) || FORBIDDEN_NOTE_KEYS.has(scope)) {
+      throw new Error('无效的节点或作用域标识');
+    }
+    if (!key || key.length > 128 || /[\r\n\0]/.test(key) || FORBIDDEN_NOTE_KEYS.has(key)) {
+      throw new Error('无效的端口标识');
+    }
+    if (note.length > 240) {
+      throw new Error('端口用途说明不能超过 240 个字符');
+    }
+    const all = this.readPortNotes();
+    const existedScope = Boolean(all[scope] && typeof all[scope] === 'object');
+    const bucket = existedScope ? { ...all[scope] } : {};
+    if (note) {
+      if (!existedScope && Object.keys(all).length >= MAX_PORT_NOTE_SCOPES) {
+        throw new Error(`端口用途作用域数量已达上限 (${MAX_PORT_NOTE_SCOPES})`);
+      }
+      if (!Object.prototype.hasOwnProperty.call(bucket, key) && Object.keys(bucket).length >= MAX_PORT_NOTES_PER_SCOPE) {
+        throw new Error(`单节点端口用途备注数量已达上限 (${MAX_PORT_NOTES_PER_SCOPE})`);
+      }
+      bucket[key] = note;
+    } else {
+      delete bucket[key];
+    }
+    if (Object.keys(bucket).length) {
+      all[scope] = bucket;
+    } else {
+      delete all[scope];
+    }
+    fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    const notesPath = this._portNotesPath();
+    const tmpPath = `${notesPath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 });
+      fs.renameSync(tmpPath, notesPath);
+    } catch (err) {
+      try { fs.unlinkSync(tmpPath); } catch {}
+      throw err;
+    }
+    return all;
   }
 
   _agentToolsMeta() {
@@ -537,6 +628,7 @@ export class FrpdeckBridge {
       systemd,
       agentTools: this._agentToolsMeta(),
       authHub: this._authHubSnapshot(),
+      rescueShard: this.rescue.getShardChannelStatus(),
       lastError: ready ? '' : `独立后台服务 (${t.origin}) 当前未运行`,
     };
   }
@@ -758,6 +850,19 @@ export class FrpdeckBridge {
       this._sendJson(res, 200, { ok: true, data: await this.getMeta() });
       return;
     }
+    if (subPath === '/port-notes' && req.method === 'GET') {
+      this._sendJson(res, 200, { ok: true, data: this.readPortNotes() });
+      return;
+    }
+    if (subPath === '/port-notes' && (req.method === 'PUT' || req.method === 'POST')) {
+      try {
+        const body = await this._readJsonBody(req);
+        this._sendJson(res, 200, { ok: true, data: this.updatePortNote(body) });
+      } catch (err) {
+        this._sendJson(res, 400, { ok: false, error: err?.message || '无效的端口备注请求' });
+      }
+      return;
+    }
     if (subPath === '/service/start' && req.method === 'POST') {
       this._sendJson(res, 200, { ok: true, data: await this.startBackgroundService() });
       return;
@@ -784,6 +889,92 @@ export class FrpdeckBridge {
       return;
     }
 
+    // ---------- STCP Rescue Channel (encrypted local + wgqAuth cloud shard) ----------
+    if (subPath === '/rescue' || subPath.startsWith('/rescue/')) {
+      try {
+        if (subPath === '/rescue/status' && req.method === 'GET') {
+          this._sendJson(res, 200, { ok: true, data: await this.rescue.getStatus({ reconcile: true }) });
+          return;
+        }
+        if (subPath === '/rescue/generate-key' && req.method === 'POST') {
+          this._sendJson(res, 200, { ok: true, data: { secretKey: generateRescueSecretKey() } });
+          return;
+        }
+        if (subPath === '/rescue/sync' && req.method === 'POST') {
+          const body = await this._readJsonBody(req);
+          const allowed = new Set(['sync', 'pull', 'push', 'force-pull', 'force-push']);
+          const mode = allowed.has(body?.mode) ? body.mode : 'sync';
+          const sync = await this.rescue.syncWithAuth({ mode });
+          const status = await this.rescue.getStatus({ reconcile: false });
+          this._sendJson(res, 200, { ok: true, data: { ...status, sync } });
+          return;
+        }
+        if (subPath === '/rescue/profiles' && req.method === 'POST') {
+          const body = await this._readJsonBody(req, 128 * 1024);
+          const saved = await this.rescue.upsertProfile(body, null);
+          this._sendJson(res, 201, { ok: true, data: saved });
+          return;
+        }
+        if (subPath === '/rescue/import-toml' && req.method === 'POST') {
+          const body = await this._readJsonBody(req, 384 * 1024);
+          const result = await this.rescue.importFromToml(body);
+          this._sendJson(res, 200, { ok: true, data: result });
+          return;
+        }
+        if (subPath === '/rescue/import-client' && req.method === 'POST') {
+          const body = await this._readJsonBody(req);
+          const result = await this.rescue.importFromClient(body?.clientId, body || {});
+          this._sendJson(res, 200, { ok: true, data: result });
+          return;
+        }
+        const rescueStartMatch = subPath.match(/^\/rescue\/profiles\/([A-Za-z0-9_-]+)\/start$/);
+        if (rescueStartMatch && req.method === 'POST') {
+          const body = await this._readJsonBody(req);
+          const started = await this.rescue.startSession(rescueStartMatch[1], body || {});
+          this._sendJson(res, 200, { ok: true, data: started });
+          return;
+        }
+        const rescueStopMatch = subPath.match(/^\/rescue\/profiles\/([A-Za-z0-9_-]+)\/stop$/);
+        if (rescueStopMatch && req.method === 'POST') {
+          const stopped = await this.rescue.stopSession(rescueStopMatch[1], { reason: 'manual' });
+          this._sendJson(res, 200, { ok: true, data: stopped });
+          return;
+        }
+        const rescueExportMatch = subPath.match(/^\/rescue\/profiles\/([A-Za-z0-9_-]+)\/export-toml$/);
+        if (rescueExportMatch && req.method === 'POST') {
+          const body = await this._readJsonBody(req);
+          const exported = this.rescue.exportOfflineToml(rescueExportMatch[1], body || {});
+          this._sendJson(res, 200, { ok: true, data: exported });
+          return;
+        }
+        const rescueItemMatch = subPath.match(/^\/rescue\/profiles\/([A-Za-z0-9_-]+)$/);
+        if (rescueItemMatch) {
+          const id = rescueItemMatch[1];
+          if (req.method === 'PATCH' || req.method === 'PUT') {
+            const body = await this._readJsonBody(req, 128 * 1024);
+            const saved = await this.rescue.upsertProfile(body, id);
+            this._sendJson(res, 200, { ok: true, data: saved });
+            return;
+          }
+          if (req.method === 'DELETE') {
+            const removed = await this.rescue.deleteProfile(id);
+            this._sendJson(res, 200, { ok: true, data: removed });
+            return;
+          }
+        }
+        this._sendJson(res, 404, { ok: false, error: 'unknown rescue endpoint' });
+      } catch (err) {
+        const status = err && typeof err.statusCode === 'number' ? err.statusCode : 500;
+        this._sendJson(res, status, {
+          ok: false,
+          code: err?.code || 'RESCUE_ERROR',
+          conflict: err?.code === 'AUTH_GITHUB_CONFLICT',
+          error: err?.message || String(err),
+        });
+      }
+      return;
+    }
+
     if (/[\r\n\0\\]/.test(subPath) || /%2e|%2f/i.test(subPath)) {
       this._sendJson(res, 400, { ok: false, error: 'invalid request path' });
       return;
@@ -792,6 +983,36 @@ export class FrpdeckBridge {
     if (!normalizedSubPath.startsWith('/api/v1/') || subPath.includes('..')) {
       this._sendJson(res, 404, { ok: false, error: 'unknown frpdeck plugin endpoint' });
       return;
+    }
+
+    // Protect temporary rescue Visitor clients from exposing secretKey via regular client routes
+    if (req.method === 'GET' && normalizedSubPath === '/api/v1/clients') {
+      try {
+        const list = await this.apiJSON('GET', '/api/v1/clients');
+        const filtered = Array.isArray(list) ? list.filter(c => !isRescueClientName(c?.name)) : [];
+        this._sendJson(res, 200, { ok: true, data: filtered });
+      } catch (err) {
+        const t = this._target();
+        this._sendJson(res, 503, {
+          ok: false,
+          code: 'daemon_offline',
+          error: `独立后台服务 (${t.origin}) 未运行，请点击上方按钮启动或安装为系统后台服务 (${err.message})`,
+        });
+      }
+      return;
+    }
+    const clientItemProxyMatch = normalizedSubPath.match(/^\/api\/v1\/clients\/([^/]+)(?:\/|$)/);
+    if (clientItemProxyMatch) {
+      let decodedId = clientItemProxyMatch[1];
+      try { decodedId = decodeURIComponent(clientItemProxyMatch[1]); } catch {}
+      if (this.rescue.isManagedRescueClientId(decodedId)) {
+        this._sendJson(res, 403, {
+          ok: false,
+          code: 'RESCUE_CLIENT_PROTECTED',
+          error: '该临时客户端由「应急通道」托管，禁止从普通客户端接口读取其密钥配置',
+        });
+        return;
+      }
     }
 
     const t = this._target();
@@ -914,6 +1135,7 @@ export class FrpdeckBridge {
     // background daemon or any active frpc tunnels!
     if (this.disposed) return;
     this.disposed = true;
+    if (this.rescue) this.rescue.dispose();
     for (const d of this.routeDisposers.splice(0)) {
       try { d(); } catch {}
     }
