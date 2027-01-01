@@ -2177,10 +2177,23 @@ window.__ModuleLoader__.load({
       const [busyId, setBusyId] = useState('');
       const [syncBusy, setSyncBusy] = useState(false);
       const [syncConflict, setSyncConflict] = useState(false);
+      const [nowMs, setNowMs] = useState(() => Date.now());
 
       useEffect(() => {
         if (!rescue) refreshRescue();
       }, []);
+
+      useEffect(() => {
+        if (activeSessions.length === 0) return undefined;
+        const timer = setInterval(() => {
+          const cur = Date.now();
+          setNowMs(cur);
+          if (activeSessions.some(s => s.expiresAt && Date.parse(s.expiresAt) <= cur)) {
+            refreshRescue();
+          }
+        }, 15000);
+        return () => clearInterval(timer);
+      }, [activeSessions.length, activeSessions.map(s => s.expiresAt || '').join(',')]);
 
       async function handleSync(mode) {
         setSyncBusy(true);
@@ -2341,7 +2354,9 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'fd-badge fd-badge-info fd-mono' }, `${s.bindAddr}:${s.bindPort}`),
                   h('span', { className: `fd-badge ${s.sshBanner ? 'fd-badge-ok' : (s.portListening ? 'fd-badge-info' : 'fd-badge-warn')}` },
                     s.sshBanner ? `SSH 已响应` : (s.portListening ? '本地端口已监听' : '连接建立中')),
-                  h('span', { className: 'fd-badge fd-badge-subtle' }, formatRemaining(s.remainingSeconds))),
+                  h('span', { className: 'fd-badge fd-badge-subtle' }, formatRemaining(
+                    s.expiresAt ? Math.max(0, Math.round((Date.parse(s.expiresAt) - nowMs) / 1000)) : s.remainingSeconds,
+                  ))),
                 h('div', { className: 'fd-actions' },
                   h('button', { type: 'button', className: 'fd-btn fd-btn-primary fd-btn-xs', onClick: () => copyText(s.sshCommand, notify) },
                     h(Icon, { name: 'copy', size: 12 }), '复制 SSH 命令'),
@@ -3315,6 +3330,7 @@ window.__ModuleLoader__.load({
       const [serverName, setServerName] = useState(profile?.serverName || 'wgq-ssh');
       const [authToken, setAuthToken] = useState('');
       const [secretKey, setSecretKey] = useState('');
+      const [showSecretKey, setShowSecretKey] = useState(false);
       const [tlsEnable, setTlsEnable] = useState(Boolean(profile?.tlsEnable));
       const [defaultBindPort, setDefaultBindPort] = useState(String(profile?.defaultBindPort ?? 22080));
       const [ttlMinutes, setTtlMinutes] = useState(String(profile?.ttlMinutes ?? 30));
@@ -3324,7 +3340,11 @@ window.__ModuleLoader__.load({
       async function genKey() {
         try {
           const res = await apiFetch(`${BASE}/rescue/generate-key`, { method: 'POST' });
-          if (res?.secretKey) setSecretKey(res.secretKey);
+          if (res?.secretKey) {
+            setSecretKey(res.secretKey);
+            setShowSecretKey(true);
+            notify('已生成高强度 STCP 密钥，可点右侧「复制」配置到目标机 frpc.toml', 'ok');
+          }
         } catch (err) {
           notify(err.message, 'err');
         }
@@ -3380,8 +3400,10 @@ window.__ModuleLoader__.load({
           h('label', { className: 'fd-field' },
             h('span', { className: 'fd-label' }, isEdit && profile.hasSecretKey ? `STCP secretKey（已存 ${profile.secretKeyHint}，留空不变）` : 'STCP secretKey *'),
             h('div', { className: 'fd-row', style: { flexWrap: 'nowrap' } },
-              h('input', { className: 'fd-input fd-mono', type: 'password', autoComplete: 'off', required: !isEdit, placeholder: isEdit ? '留空保持原密钥' : '粘贴或点击右侧生成', value: secretKey, onChange: e => setSecretKey(e.target.value) }),
-              h('button', { type: 'button', className: 'fd-btn fd-btn-xs', onClick: genKey }, '生成'))),
+              h('input', { className: 'fd-input fd-mono', type: showSecretKey ? 'text' : 'password', autoComplete: 'off', required: !isEdit, placeholder: isEdit ? '留空保持原密钥' : '粘贴或点击右侧生成', value: secretKey, onChange: e => setSecretKey(e.target.value) }),
+              h('button', { type: 'button', className: 'fd-btn fd-btn-xs', onClick: genKey }, '生成'),
+              secretKey ? h('button', { type: 'button', className: 'fd-btn fd-btn-xs', onClick: () => setShowSecretKey(v => !v) }, showSecretKey ? '隐藏' : '显示') : null,
+              secretKey ? h('button', { type: 'button', className: 'fd-btn fd-btn-xs', onClick: () => copyText(secretKey, notify) }, '复制') : null)),
           h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '默认本地监听端口（0 为自动分配）'), h('input', { className: 'fd-input fd-mono', type: 'number', min: 0, max: 65535, value: defaultBindPort, onChange: e => setDefaultBindPort(e.target.value) })),
           h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '开启后自动关闭租期'),
             h('select', { className: 'fd-select', value: ttlMinutes, onChange: e => setTtlMinutes(e.target.value) },
@@ -3456,21 +3478,21 @@ window.__ModuleLoader__.load({
         onClose,
       },
       h('div', { className: 'fd-subtabs', style: { marginBottom: '12px' } },
-        h('button', { type: 'button', className: `fd-subtab${mode === 'file' ? ' is-active' : ''}`, onClick: () => { setMode('file'); setPreview(null); } }, '本机 frpc.toml 文件'),
-        h('button', { type: 'button', className: `fd-subtab${mode === 'paste' ? ' is-active' : ''}`, onClick: () => { setMode('paste'); setPreview(null); } }, '粘贴 frpc.toml 内容'),
-        h('button', { type: 'button', className: `fd-subtab${mode === 'client' ? ' is-active' : ''}`, onClick: () => { setMode('client'); setPreview(null); } }, `已有客户端 (${clients.length})`)),
+        h('button', { type: 'button', className: `fd-subtab${mode === 'file' ? ' is-active' : ''}`, onClick: () => { setMode('file'); setPreview(null); setSelectedNames([]); } }, '本机 frpc.toml 文件'),
+        h('button', { type: 'button', className: `fd-subtab${mode === 'paste' ? ' is-active' : ''}`, onClick: () => { setMode('paste'); setPreview(null); setSelectedNames([]); } }, '粘贴 frpc.toml 内容'),
+        h('button', { type: 'button', className: `fd-subtab${mode === 'client' ? ' is-active' : ''}`, onClick: () => { setMode('client'); setPreview(null); setSelectedNames([]); } }, `已有客户端 (${clients.length})`)),
 
       h('div', { className: 'fd-grid-2', style: { marginBottom: '10px' } },
         h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '目标主机标识 (HostKeyAlias)'), h('input', { className: 'fd-input fd-mono', value: targetHostname, onChange: e => setTargetHostname(e.target.value) })),
         h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '目标 SSH 用户名'), h('input', { className: 'fd-input fd-mono', value: sshUser, onChange: e => setSshUser(e.target.value) }))),
 
       mode === 'file' ? h('div', { className: 'fd-grid-2' },
-        h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '本机 frpc.toml 路径'), h('input', { className: 'fd-input fd-mono', value: filePath, onChange: e => setFilePath(e.target.value) })),
+        h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '本机 frpc.toml 路径'), h('input', { className: 'fd-input fd-mono', value: filePath, onChange: e => { setFilePath(e.target.value); setPreview(null); setSelectedNames([]); } })),
         h('label', { className: 'fd-field' }, h('span', { className: 'fd-label' }, '本机 Sudo 密码（若为 root 0600 文件）'), h('input', { className: 'fd-input', type: 'password', autoComplete: 'off', placeholder: '仅通过 stdin 只读提取，不落盘不入日志', value: sudoPassword, onChange: e => setSudoPassword(e.target.value) }))) : null,
 
       mode === 'paste' ? h('label', { className: 'fd-field' },
         h('span', { className: 'fd-label' }, '粘贴 frpc.toml 原文'),
-        h('textarea', { className: 'fd-textarea fd-mono', rows: 6, placeholder: 'serverAddr = "203.0.113.10"\n...', value: tomlText, onChange: e => setTomlText(e.target.value) })) : null,
+        h('textarea', { className: 'fd-textarea fd-mono', rows: 6, placeholder: 'serverAddr = "203.0.113.10"\n...', value: tomlText, onChange: e => { setTomlText(e.target.value); setPreview(null); setSelectedNames([]); } })) : null,
 
       mode === 'client' ? h('label', { className: 'fd-field' },
         h('span', { className: 'fd-label' }, '选择本机 frpdeck 客户端'),

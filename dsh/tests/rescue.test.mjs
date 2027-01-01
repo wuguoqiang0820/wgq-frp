@@ -10,6 +10,7 @@ import {
   RESCUE_SHARD_NAMESPACE,
   mergeRescueData,
   parseFrpcTomlStcp,
+  readLocalFrpcToml,
 } from '../lib/rescue.js';
 
 function makeTempDir(prefix = 'frpdeck-rescue-test-') {
@@ -425,5 +426,101 @@ secretKey = "StcpRescueKey#1234567890"
     await daemon.close();
     fs.rmSync(dirA, { recursive: true, force: true });
     fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('Security & concurrency regression: blocks rescue client bypass by name or pre-reconcile ID, deduplicates concurrent starts, honors tombstones on pull, awaits expired TTL stop, and restricts sudo path ext', async () => {
+  const dirA = makeTempDir('frp-rescue-sec-a-');
+  const dirFresh = makeTempDir('frp-rescue-sec-fresh-');
+  const remoteShards = new Map();
+  const mockAuth = makeMockAuthService(remoteShards);
+  const daemon = await startMockFrpdeckDaemon();
+
+  const ctx = { get: name => (name === 'wgqAuth' ? mockAuth : null) };
+  const bridgeA = new FrpdeckBridge(ctx, {
+    dataDir: dirA,
+    targetUrl: daemon.url,
+    rescueProbePortFn: async () => {
+      await new Promise(r => setTimeout(r, 40));
+      return { connected: true, banner: 'SSH-2.0-OpenSSH_9.6p1' };
+    },
+  });
+  const bridgeFresh = new FrpdeckBridge(ctx, {
+    dataDir: dirFresh,
+    targetUrl: daemon.url,
+    rescueProbePortFn: async () => ({ connected: true, banner: 'SSH-2.0-OpenSSH_9.6p1' }),
+  });
+
+  try {
+    const created = await invokeBridge(bridgeA, 'POST', '/rescue/profiles', {
+      name: 'Sec Test',
+      targetHostname: 'sec-host',
+      sshUser: 'ops',
+      serverAddr: '203.0.113.10',
+      serverPort: 7000,
+      authToken: 'TokSec#111',
+      serverName: 'wgq-ssh',
+      secretKey: 'KeySec#222',
+    });
+    assert.equal(created.statusCode, 201);
+    const profId = created.json.data.profile.id;
+
+    // 1. Concurrent startSession calls must NOT spawn duplicate clients
+    const [s1, s2] = await Promise.all([
+      invokeBridge(bridgeA, 'POST', `/rescue/profiles/${profId}/start`, { bindPort: 0, ttlMinutes: 30 }),
+      invokeBridge(bridgeA, 'POST', `/rescue/profiles/${profId}/start`, { bindPort: 0, ttlMinutes: 30 }),
+    ]);
+    assert.equal(s1.statusCode, 200);
+    assert.equal(s2.statusCode, 200);
+    assert.equal(daemon.clients.size, 1);
+    const rescueClientId = s1.json.data.session.clientId;
+    const rescueClientName = `${RESCUE_CLIENT_PREFIX}${profId}`;
+
+    // 2. Bypass by client NAME (__rescue_<id>) MUST be blocked with 403
+    const byName = await invokeBridge(bridgeA, 'GET', `/api/v1/clients/${encodeURIComponent(rescueClientName)}/toml`);
+    assert.equal(byName.statusCode, 403);
+    assert.equal(byName.json.code, 'RESCUE_CLIENT_PROTECTED');
+
+    // 3. Brand-new bridge instance (simulating DSH restart before /rescue/status) MUST still block by ID
+    const byIdFresh = await invokeBridge(bridgeFresh, 'GET', `/api/v1/clients/${encodeURIComponent(rescueClientId)}/toml`);
+    assert.equal(byIdFresh.statusCode, 403);
+    assert.equal(byIdFresh.json.code, 'RESCUE_CLIENT_PROTECTED');
+
+    // 4. Expired session in reconcileActiveSessions is awaited before GET /rescue/status responds
+    bridgeA.rescue._sessions.get(profId).expiresAt = new Date(Date.now() - 10_000).toISOString();
+    const stAfterExp = await invokeBridge(bridgeA, 'GET', '/rescue/status');
+    assert.equal(stAfterExp.statusCode, 200);
+    assert.equal(stAfterExp.json.data.activeSessions.length, 0);
+    assert.equal(daemon.clients.has(rescueClientId), false);
+
+    // 5. Deleting last profile locally and pulling must NOT resurrect deleted profile
+    const remoteBeforeDelete = structuredClone(remoteShards.get(RESCUE_SHARD_NAMESPACE));
+    const delRes = await invokeBridge(bridgeA, 'DELETE', `/rescue/profiles/${profId}`);
+    assert.equal(delRes.statusCode, 200);
+    // Simulate stale remote shard still having the deleted item
+    remoteShards.set(RESCUE_SHARD_NAMESPACE, remoteBeforeDelete);
+    const pullRes = await invokeBridge(bridgeA, 'POST', '/rescue/sync', { mode: 'pull' });
+    assert.equal(pullRes.statusCode, 200);
+    assert.equal(pullRes.json.data.profiles.length, 0);
+
+    // 6. sudo fallback refuses non-.toml/.ini files (when running as non-root)
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const blockedFile = path.join(dirA, 'secret.txt');
+      fs.writeFileSync(blockedFile, 'nope', { mode: 0o000 });
+      try {
+        await assert.rejects(
+          () => readLocalFrpcToml(blockedFile, { sudoPassword: '' }),
+          err => err.code === 'RESCUE_FORBIDDEN_SUDO_PATH',
+        );
+      } finally {
+        fs.chmodSync(blockedFile, 0o600);
+      }
+    }
+  } finally {
+    bridgeA.dispose();
+    bridgeFresh.dispose();
+    await daemon.close();
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirFresh, { recursive: true, force: true });
   }
 });

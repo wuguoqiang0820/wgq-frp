@@ -523,6 +523,10 @@ export async function readLocalFrpcToml(rawPath, { sudoPassword = '', homeDir = 
       throw createRescueError('RESCUE_NOT_FOUND', `文件不存在: ${absPath}`, 404);
     }
     if ((err.code === 'EACCES' || err.code === 'EPERM') && process.platform !== 'win32') {
+      const ext = path.extname(absPath).toLowerCase();
+      if (ext !== '.toml' && ext !== '.ini') {
+        throw createRescueError('RESCUE_FORBIDDEN_SUDO_PATH', '安全策略仅允许通过 sudo 读取 .toml 或 .ini 配置文件', 403);
+      }
       const content = await readViaSudoStdin(absPath, String(sudoPassword || ''));
       return { path: absPath, content };
     }
@@ -642,6 +646,9 @@ export class RescueManager {
 
     this._timers = new Map();
     this._sessions = new Map(); // profileId -> session metadata
+    this._knownRescueClientIds = new Set();
+    this._reconciledOnce = false;
+    this._startingPromises = new Map();
     this._syncQueue = Promise.resolve();
     this._loadPersistedSessions();
   }
@@ -749,6 +756,7 @@ export class RescueManager {
       for (const [profileId, sess] of Object.entries(parsed)) {
         if (!sess || typeof sess !== 'object' || !sess.clientId) continue;
         this._sessions.set(profileId, sess);
+        this._knownRescueClientIds.add(sess.clientId);
         this._armSessionTimer(profileId, sess);
       }
     } catch {}
@@ -798,13 +806,32 @@ export class RescueManager {
     this._timers.set(profileId, timer);
   }
 
-  isManagedRescueClientId(clientId) {
-    const id = String(clientId || '').trim();
-    if (!id) return false;
+  rememberRescueClientIds(clients) {
+    if (!Array.isArray(clients)) return;
+    for (const c of clients) {
+      if (c && isRescueClientName(c.name) && c.id) {
+        this._knownRescueClientIds.add(String(c.id));
+      }
+    }
+  }
+
+  isManagedRescueClientId(clientIdOrName) {
+    const ref = String(clientIdOrName || '').trim();
+    if (!ref) return false;
+    if (isRescueClientName(ref)) return true;
+    if (this._knownRescueClientIds.has(ref)) return true;
     for (const sess of this._sessions.values()) {
-      if (sess.clientId === id) return true;
+      if (sess.clientId === ref || sess.clientName === ref) return true;
     }
     return false;
+  }
+
+  async ensureRescueClientGuard(clientIdOrName) {
+    if (this.isManagedRescueClientId(clientIdOrName)) return true;
+    if (!this._reconciledOnce && this.apiJSON) {
+      await this.reconcileActiveSessions();
+    }
+    return this.isManagedRescueClientId(clientIdOrName);
   }
 
   getShardChannelStatus() {
@@ -844,6 +871,8 @@ export class RescueManager {
       return;
     }
     if (!Array.isArray(clients)) return;
+    this._reconciledOnce = true;
+    this.rememberRescueClientIds(clients);
     const rescueByName = new Map();
     for (const c of clients) {
       if (c && isRescueClientName(c.name)) {
@@ -852,6 +881,7 @@ export class RescueManager {
     }
 
     let changed = false;
+    const expiredIds = [];
     // Remove sessions whose backing client no longer exists or is stopped
     for (const [profileId, sess] of [...this._sessions.entries()]) {
       const backing = rescueByName.get(sess.clientName) || clients.find(c => c.id === sess.clientId);
@@ -860,17 +890,22 @@ export class RescueManager {
         this._sessions.delete(profileId);
         changed = true;
       } else if (sess.expiresAt && Date.parse(sess.expiresAt) <= Date.now()) {
-        void this.stopSession(profileId, { reason: 'ttl-expired' }).catch(() => {});
+        expiredIds.push(profileId);
       }
+    }
+
+    for (const expiredId of expiredIds) {
+      await this.stopSession(expiredId, { reason: 'ttl-expired' }).catch(() => {});
     }
 
     // Re-discover running __rescue_<profileId> clients (e.g. after DSH reload)
     const storeData = this._readStoreData();
     const profileMap = new Map(storeData.profiles.map(p => [p.id, p]));
+    const expiredSet = new Set(expiredIds);
     for (const [name, c] of rescueByName.entries()) {
       if (!c.builtin?.running) continue;
       const profileId = name.slice(RESCUE_CLIENT_PREFIX.length);
-      if (this._sessions.has(profileId)) continue;
+      if (expiredSet.has(profileId) || this._sessions.has(profileId)) continue;
       const v = Array.isArray(c.visitors) && c.visitors[0] ? c.visitors[0] : null;
       const bindPort = Number(v?.bindPort) || 0;
       const bindAddr = v?.bindAddr || '127.0.0.1';
@@ -889,6 +924,7 @@ export class RescueManager {
         sshCommand: prof ? buildSshRescueCommand(prof, bindPort, bindAddr) : `ssh -p ${bindPort} 127.0.0.1`,
       };
       this._sessions.set(profileId, sess);
+      if (c.id) this._knownRescueClientIds.add(String(c.id));
       changed = true;
     }
 
@@ -927,13 +963,13 @@ export class RescueManager {
     return next;
   }
 
-  async _maybeAutoSyncAfterWrite() {
+  async _maybeAutoSyncUnlocked() {
     const ch = this.getShardChannelStatus();
     if (!ch.ready) {
       return { attempted: false, reason: 'shard_not_ready' };
     }
     try {
-      const res = await this.syncWithAuth({ mode: 'sync' });
+      const res = await this._syncWithAuthUnlocked({ mode: 'sync' });
       return { attempted: true, ok: true, ...res };
     } catch (err) {
       return {
@@ -947,7 +983,10 @@ export class RescueManager {
   }
 
   async syncWithAuth({ mode = 'sync' } = {}) {
-    return this._enqueueSync(async () => {
+    return this._enqueueSync(() => this._syncWithAuthUnlocked({ mode }));
+  }
+
+  async _syncWithAuthUnlocked({ mode = 'sync' } = {}) {
       const auth = this.getAuthService();
       if (!auth || typeof auth.pullPluginShard !== 'function' || typeof auth.pushPluginShard !== 'function') {
         throw createRescueError('AUTH_UNAVAILABLE', '未检测到支持分片加密同步的凭据中心插件 (@wgq/dsh-auth)', 503);
@@ -974,9 +1013,10 @@ export class RescueManager {
             return { direction: 'noop', revision: local.revision, count: local.profiles.length };
           }
           const remoteData = normalizeStoreData(remote.data);
+          const localPristine = local.profiles.length === 0 && Object.keys(local.deletedIds).length === 0;
           const nextData = mode === 'force-pull'
             ? remoteData
-            : (local.profiles.length === 0 ? remoteData : mergeRescueData(local, remoteData));
+            : (localPristine ? remoteData : mergeRescueData(local, remoteData));
           this._writeStoreData(nextData);
           this._writeSyncMeta({
             remoteSha: remote.sha || '',
@@ -1093,63 +1133,66 @@ export class RescueManager {
         });
         throw err;
       }
-    });
   }
 
   async upsertProfile(input = {}, id = null) {
-    const data = this._readStoreData();
-    const existingIdx = id ? data.profiles.findIndex(p => p.id === id) : -1;
-    if (id && existingIdx < 0) {
-      throw createRescueError('RESCUE_NOT_FOUND', `未找到应急通道条目: ${id}`, 404);
-    }
-    const existing = existingIdx >= 0 ? data.profiles[existingIdx] : null;
-    const record = buildRescueProfile(input, existing);
-    const profiles = [...data.profiles];
-    if (existingIdx >= 0) {
-      profiles[existingIdx] = record;
-    } else {
-      profiles.unshift(record);
-    }
-    const deletedIds = { ...data.deletedIds };
-    delete deletedIds[record.id];
+    return this._enqueueSync(async () => {
+      const data = this._readStoreData();
+      const existingIdx = id ? data.profiles.findIndex(p => p.id === id) : -1;
+      if (id && existingIdx < 0) {
+        throw createRescueError('RESCUE_NOT_FOUND', `未找到应急通道条目: ${id}`, 404);
+      }
+      const existing = existingIdx >= 0 ? data.profiles[existingIdx] : null;
+      const record = buildRescueProfile(input, existing);
+      const profiles = [...data.profiles];
+      if (existingIdx >= 0) {
+        profiles[existingIdx] = record;
+      } else {
+        profiles.unshift(record);
+      }
+      const deletedIds = { ...data.deletedIds };
+      delete deletedIds[record.id];
 
-    const saved = this._writeStoreData({
-      ...data,
-      revision: data.revision + 1,
-      updatedAt: record.updatedAt,
-      profiles,
-      deletedIds,
+      const saved = this._writeStoreData({
+        ...data,
+        revision: data.revision + 1,
+        updatedAt: record.updatedAt,
+        profiles,
+        deletedIds,
+      });
+      const sync = await this._maybeAutoSyncUnlocked();
+      return {
+        profile: toRescueProfileSummary(record, this._sessions.get(record.id) || null),
+        sync,
+        revision: saved.revision,
+      };
     });
-    const sync = await this._maybeAutoSyncAfterWrite();
-    return {
-      profile: toRescueProfileSummary(record, this._sessions.get(record.id) || null),
-      sync,
-      revision: saved.revision,
-    };
   }
 
   async deleteProfile(id) {
     const targetId = String(id || '').trim();
-    const data = this._readStoreData();
-    const existing = data.profiles.find(p => p.id === targetId);
-    if (!existing) {
-      throw createRescueError('RESCUE_NOT_FOUND', `未找到应急通道条目: ${targetId}`, 404);
-    }
     if (this._sessions.has(targetId)) {
       await this.stopSession(targetId, { reason: 'profile-deleted' }).catch(() => {});
     }
-    const now = new Date().toISOString();
-    const profiles = data.profiles.filter(p => p.id !== targetId);
-    const deletedIds = { ...data.deletedIds, [targetId]: now };
-    this._writeStoreData({
-      ...data,
-      revision: data.revision + 1,
-      updatedAt: now,
-      profiles,
-      deletedIds,
+    return this._enqueueSync(async () => {
+      const data = this._readStoreData();
+      const existing = data.profiles.find(p => p.id === targetId);
+      if (!existing) {
+        throw createRescueError('RESCUE_NOT_FOUND', `未找到应急通道条目: ${targetId}`, 404);
+      }
+      const now = new Date().toISOString();
+      const profiles = data.profiles.filter(p => p.id !== targetId);
+      const deletedIds = { ...data.deletedIds, [targetId]: now };
+      this._writeStoreData({
+        ...data,
+        revision: data.revision + 1,
+        updatedAt: now,
+        profiles,
+        deletedIds,
+      });
+      const sync = await this._maybeAutoSyncUnlocked();
+      return { deletedId: targetId, sync };
     });
-    const sync = await this._maybeAutoSyncAfterWrite();
-    return { deletedId: targetId, sync };
   }
 
   async importFromToml(input = {}) {
@@ -1215,61 +1258,63 @@ export class RescueManager {
       throw createRescueError('RESCUE_INVALID_INPUT', '请至少勾选一条 STCP 隧道进行导入', 400);
     }
 
-    const data = this._readStoreData();
-    const profiles = [...data.profiles];
-    const deletedIds = { ...data.deletedIds };
-    const importedSummaries = [];
-    const now = new Date().toISOString();
+    return this._enqueueSync(async () => {
+      const data = this._readStoreData();
+      const profiles = [...data.profiles];
+      const deletedIds = { ...data.deletedIds };
+      const importedSummaries = [];
+      const now = new Date().toISOString();
 
-    for (const p of toImport) {
-      if (!p.secretKey) continue;
-      // Update existing matching (serverAddr, serverPort, serverName) or insert new
-      const matchIdx = profiles.findIndex(x =>
-        x.serverAddr === parsed.serverAddr
-        && Number(x.serverPort) === Number(parsed.serverPort)
-        && x.serverName === p.name,
-      );
-      const existing = matchIdx >= 0 ? profiles[matchIdx] : null;
-      const customName = sanitizeLine(input.name || '', 120);
-      const rec = buildRescueProfile({
-        name: customName && toImport.length === 1 ? customName : (existing?.name || `${defaultHost} · ${p.name}`),
-        targetHostname: input.targetHostname !== undefined ? input.targetHostname : (existing?.targetHostname || defaultHost),
-        sshUser: input.sshUser !== undefined ? input.sshUser : (existing?.sshUser || defaultUser),
-        sshPort: p.localPort || 22,
-        serverAddr: parsed.serverAddr,
-        serverPort: parsed.serverPort,
-        tlsEnable: parsed.tlsEnable,
-        authToken: parsed.authToken,
-        serverName: p.name,
-        secretKey: p.secretKey,
-        defaultBindPort: input.defaultBindPort ?? existing?.defaultBindPort ?? 22080,
-        ttlMinutes: input.ttlMinutes ?? existing?.ttlMinutes ?? 30,
-        note: input.note !== undefined ? input.note : (existing?.note || `导入自 ${sourceLabel}`),
-      }, existing);
+      for (const p of toImport) {
+        if (!p.secretKey) continue;
+        // Update existing matching (serverAddr, serverPort, serverName) or insert new
+        const matchIdx = profiles.findIndex(x =>
+          x.serverAddr === parsed.serverAddr
+          && Number(x.serverPort) === Number(parsed.serverPort)
+          && x.serverName === p.name,
+        );
+        const existing = matchIdx >= 0 ? profiles[matchIdx] : null;
+        const customName = sanitizeLine(input.name || '', 120);
+        const rec = buildRescueProfile({
+          name: customName && toImport.length === 1 ? customName : (existing?.name || `${defaultHost} · ${p.name}`),
+          targetHostname: input.targetHostname !== undefined ? input.targetHostname : (existing?.targetHostname || defaultHost),
+          sshUser: input.sshUser !== undefined ? input.sshUser : (existing?.sshUser || defaultUser),
+          sshPort: p.localPort || 22,
+          serverAddr: parsed.serverAddr,
+          serverPort: parsed.serverPort,
+          tlsEnable: parsed.tlsEnable,
+          authToken: parsed.authToken,
+          serverName: p.name,
+          secretKey: p.secretKey,
+          defaultBindPort: input.defaultBindPort ?? existing?.defaultBindPort ?? 22080,
+          ttlMinutes: input.ttlMinutes ?? existing?.ttlMinutes ?? 30,
+          note: input.note !== undefined ? input.note : (existing?.note || `导入自 ${sourceLabel}`),
+        }, existing);
 
-      if (matchIdx >= 0) profiles[matchIdx] = rec;
-      else profiles.unshift(rec);
-      delete deletedIds[rec.id];
-      importedSummaries.push(toRescueProfileSummary(rec, this._sessions.get(rec.id) || null));
-    }
+        if (matchIdx >= 0) profiles[matchIdx] = rec;
+        else profiles.unshift(rec);
+        delete deletedIds[rec.id];
+        importedSummaries.push(toRescueProfileSummary(rec, this._sessions.get(rec.id) || null));
+      }
 
-    if (importedSummaries.length === 0) {
-      throw createRescueError('RESCUE_INVALID_INPUT', '所选 STCP 隧道缺少 secretKey，无法导入', 400);
-    }
+      if (importedSummaries.length === 0) {
+        throw createRescueError('RESCUE_INVALID_INPUT', '所选 STCP 隧道缺少 secretKey，无法导入', 400);
+      }
 
-    this._writeStoreData({
-      ...data,
-      revision: data.revision + 1,
-      updatedAt: now,
-      profiles,
-      deletedIds,
+      this._writeStoreData({
+        ...data,
+        revision: data.revision + 1,
+        updatedAt: now,
+        profiles,
+        deletedIds,
+      });
+      const sync = await this._maybeAutoSyncUnlocked();
+      return {
+        source: sourceLabel,
+        imported: importedSummaries,
+        sync,
+      };
     });
-    const sync = await this._maybeAutoSyncAfterWrite();
-    return {
-      source: sourceLabel,
-      imported: importedSummaries,
-      sync,
-    };
   }
 
   async importFromClient(clientId, options = {}) {
@@ -1297,122 +1342,140 @@ export class RescueManager {
       throw createRescueError('RESCUE_DAEMON_UNAVAILABLE', '独立 frpdeck 后台服务未运行，无法启动临时 STCP 访问器', 503);
     }
     const targetId = String(profileId || '').trim();
-    const data = this._readStoreData();
-    const profile = data.profiles.find(p => p.id === targetId);
-    if (!profile) {
-      throw createRescueError('RESCUE_NOT_FOUND', `未找到应急通道条目: ${targetId}`, 404);
+    const inFlight = this._startingPromises.get(targetId);
+    if (inFlight) {
+      return inFlight;
     }
 
-    await this.reconcileActiveSessions();
-    const existingSess = this._sessions.get(targetId);
-    if (existingSess) {
-      return {
-        alreadyRunning: true,
-        profile: toRescueProfileSummary(profile, existingSess),
-        session: toRescueProfileSummary(profile, existingSess).activeSession,
-      };
-    }
-
-    const bindAddr = '127.0.0.1';
-    const rawBindPort = options.bindPort !== undefined && options.bindPort !== '' && options.bindPort !== null
-      ? Number(options.bindPort)
-      : Number(profile.defaultBindPort ?? 22080);
-
-    let bindPort;
-    if (rawBindPort === 0) {
-      bindPort = await allocateFreePort(bindAddr);
-    } else {
-      bindPort = normalizePort(rawBindPort, 22080);
-      const free = await isPortFree(bindPort, bindAddr);
-      if (!free) {
-        if (options.fallbackAutoPort !== false) {
-          bindPort = await allocateFreePort(bindAddr);
-        } else {
-          throw createRescueError('RESCUE_PORT_BUSY', `本机端口 ${bindPort} 已被占用，请更换监听端口或留空自动分配`, 409);
-        }
+    const run = (async () => {
+      const data = this._readStoreData();
+      const profile = data.profiles.find(p => p.id === targetId);
+      if (!profile) {
+        throw createRescueError('RESCUE_NOT_FOUND', `未找到应急通道条目: ${targetId}`, 404);
       }
-    }
 
-    const ttlMinutes = options.ttlMinutes !== undefined
-      ? normalizeTtlMinutes(options.ttlMinutes, profile.ttlMinutes ?? 30)
-      : Number(profile.ttlMinutes ?? 30);
+      await this.reconcileActiveSessions();
+      const existingSess = this._sessions.get(targetId);
+      if (existingSess) {
+        return {
+          alreadyRunning: true,
+          profile: toRescueProfileSummary(profile, existingSess),
+          session: toRescueProfileSummary(profile, existingSess).activeSession,
+        };
+      }
 
-    const clientName = `${RESCUE_CLIENT_PREFIX}${profile.id}`;
-    // Clean any stale leftover temporary client with same name
-    try {
-      const clients = await this.apiJSON('GET', '/api/v1/clients');
-      if (Array.isArray(clients)) {
-        for (const c of clients) {
-          if (c && c.name === clientName) {
-            await this.apiJSON('POST', `/api/v1/clients/${encodeURIComponent(c.id)}/stop`).catch(() => {});
-            await this.apiJSON('DELETE', `/api/v1/clients/${encodeURIComponent(c.id)}`).catch(() => {});
+      const bindAddr = '127.0.0.1';
+      const rawBindPort = options.bindPort !== undefined && options.bindPort !== '' && options.bindPort !== null
+        ? Number(options.bindPort)
+        : Number(profile.defaultBindPort ?? 22080);
+
+      let bindPort;
+      if (rawBindPort === 0) {
+        bindPort = await allocateFreePort(bindAddr);
+      } else {
+        bindPort = normalizePort(rawBindPort, 22080);
+        const free = await isPortFree(bindPort, bindAddr);
+        if (!free) {
+          if (options.fallbackAutoPort !== false) {
+            bindPort = await allocateFreePort(bindAddr);
+          } else {
+            throw createRescueError('RESCUE_PORT_BUSY', `本机端口 ${bindPort} 已被占用，请更换监听端口或留空自动分配`, 409);
           }
         }
       }
-    } catch {}
 
-    const created = await this.apiJSON('POST', '/api/v1/clients', {
-      name: clientName,
-      serverAddr: profile.serverAddr,
-      serverPort: Number(profile.serverPort) || 7000,
-      token: profile.authToken || '',
-      tlsEnable: Boolean(profile.tlsEnable),
-      autoStart: false,
-      proxies: [],
-      visitors: [
-        {
-          name: `v-${profile.serverName}`,
-          type: 'stcp',
-          serverName: profile.serverName,
-          secretKey: profile.secretKey,
-          bindAddr,
-          bindPort,
-        },
-      ],
-    });
+      const ttlMinutes = options.ttlMinutes !== undefined
+        ? normalizeTtlMinutes(options.ttlMinutes, profile.ttlMinutes ?? 30)
+        : Number(profile.ttlMinutes ?? 30);
 
-    const clientId = created?.id;
-    if (!clientId) {
-      throw createRescueError('RESCUE_START_FAILED', '创建临时 STCP 访问器客户端失败', 500);
-    }
+      const clientName = `${RESCUE_CLIENT_PREFIX}${profile.id}`;
+      // Clean any stale leftover temporary client with same name
+      try {
+        const clients = await this.apiJSON('GET', '/api/v1/clients');
+        if (Array.isArray(clients)) {
+          for (const c of clients) {
+            if (c && c.name === clientName) {
+              await this.apiJSON('POST', `/api/v1/clients/${encodeURIComponent(c.id)}/stop`).catch(() => {});
+              await this.apiJSON('DELETE', `/api/v1/clients/${encodeURIComponent(c.id)}`).catch(() => {});
+            }
+          }
+        }
+      } catch {}
 
+      const created = await this.apiJSON('POST', '/api/v1/clients', {
+        name: clientName,
+        serverAddr: profile.serverAddr,
+        serverPort: Number(profile.serverPort) || 7000,
+        token: profile.authToken || '',
+        tlsEnable: Boolean(profile.tlsEnable),
+        autoStart: false,
+        proxies: [],
+        visitors: [
+          {
+            name: `v-${profile.serverName}`,
+            type: 'stcp',
+            serverName: profile.serverName,
+            secretKey: profile.secretKey,
+            bindAddr,
+            bindPort,
+          },
+        ],
+      });
+
+      const clientId = created?.id;
+      if (!clientId) {
+        throw createRescueError('RESCUE_START_FAILED', '创建临时 STCP 访问器客户端失败', 500);
+      }
+      this._knownRescueClientIds.add(String(clientId));
+
+      try {
+        await this.apiJSON('POST', `/api/v1/clients/${encodeURIComponent(clientId)}/start`);
+      } catch (err) {
+        await this.apiJSON('DELETE', `/api/v1/clients/${encodeURIComponent(clientId)}`).catch(() => {});
+        this._knownRescueClientIds.delete(String(clientId));
+        throw createRescueError('RESCUE_START_FAILED', `启动临时 STCP 访问器失败: ${err.message}`, 500);
+      }
+
+      const probe = await this.probePortFn(bindPort, { waitMs: 3500 }).catch(() => ({ connected: false, banner: '' }));
+      const startedAt = new Date().toISOString();
+      const expiresAt = ttlMinutes > 0
+        ? new Date(Date.now() + ttlMinutes * 60 * 1000).toISOString()
+        : null;
+      const sshCommand = buildSshRescueCommand(profile, bindPort, bindAddr);
+
+      const sess = {
+        profileId: profile.id,
+        clientId,
+        clientName,
+        bindAddr,
+        bindPort,
+        startedAt,
+        expiresAt,
+        ttlMinutes,
+        portListening: Boolean(probe?.connected),
+        sshBanner: probe?.banner || '',
+        sshCommand,
+      };
+      this._sessions.set(profile.id, sess);
+      this._armSessionTimer(profile.id, sess);
+      this._persistSessions();
+
+      const summary = toRescueProfileSummary(profile, sess);
+      return {
+        alreadyRunning: false,
+        profile: summary,
+        session: summary.activeSession,
+      };
+    })();
+
+    this._startingPromises.set(targetId, run);
     try {
-      await this.apiJSON('POST', `/api/v1/clients/${encodeURIComponent(clientId)}/start`);
-    } catch (err) {
-      await this.apiJSON('DELETE', `/api/v1/clients/${encodeURIComponent(clientId)}`).catch(() => {});
-      throw createRescueError('RESCUE_START_FAILED', `启动临时 STCP 访问器失败: ${err.message}`, 500);
+      return await run;
+    } finally {
+      if (this._startingPromises.get(targetId) === run) {
+        this._startingPromises.delete(targetId);
+      }
     }
-
-    const probe = await this.probePortFn(bindPort, { waitMs: 3500 }).catch(() => ({ connected: false, banner: '' }));
-    const startedAt = new Date().toISOString();
-    const expiresAt = ttlMinutes > 0
-      ? new Date(Date.now() + ttlMinutes * 60 * 1000).toISOString()
-      : null;
-    const sshCommand = buildSshRescueCommand(profile, bindPort, bindAddr);
-
-    const sess = {
-      profileId: profile.id,
-      clientId,
-      clientName,
-      bindAddr,
-      bindPort,
-      startedAt,
-      expiresAt,
-      ttlMinutes,
-      portListening: Boolean(probe?.connected),
-      sshBanner: probe?.banner || '',
-      sshCommand,
-    };
-    this._sessions.set(profile.id, sess);
-    this._armSessionTimer(profile.id, sess);
-    this._persistSessions();
-
-    const summary = toRescueProfileSummary(profile, sess);
-    return {
-      alreadyRunning: false,
-      profile: summary,
-      session: summary.activeSession,
-    };
   }
 
   async stopSession(profileId, { reason = 'manual' } = {}) {

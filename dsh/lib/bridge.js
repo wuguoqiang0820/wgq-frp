@@ -989,6 +989,7 @@ export class FrpdeckBridge {
     if (req.method === 'GET' && normalizedSubPath === '/api/v1/clients') {
       try {
         const list = await this.apiJSON('GET', '/api/v1/clients');
+        this.rescue.rememberRescueClientIds(list);
         const filtered = Array.isArray(list) ? list.filter(c => !isRescueClientName(c?.name)) : [];
         this._sendJson(res, 200, { ok: true, data: filtered });
       } catch (err) {
@@ -1005,7 +1006,7 @@ export class FrpdeckBridge {
     if (clientItemProxyMatch) {
       let decodedId = clientItemProxyMatch[1];
       try { decodedId = decodeURIComponent(clientItemProxyMatch[1]); } catch {}
-      if (this.rescue.isManagedRescueClientId(decodedId)) {
+      if (await this.rescue.ensureRescueClientGuard(decodedId)) {
         this._sendJson(res, 403, {
           ok: false,
           code: 'RESCUE_CLIENT_PROTECTED',
